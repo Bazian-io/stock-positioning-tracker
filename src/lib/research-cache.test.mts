@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { after, beforeEach, test } from "node:test";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { PGlite } from "@electric-sql/pglite";
 import { registerHooks } from "node:module";
 import { setTimeout } from "node:timers/promises";
 import { randomBytes } from "node:crypto";
@@ -26,11 +28,13 @@ const { workAsyncStorage } = await import("next/dist/server/app-render/work-asyn
 const { executeRevalidates } = await import("next/dist/server/revalidation-utils.js");
 const { cacheResearch, RESEARCH_CACHE_MAX_BYTES } = await import("./research-cache.ts");
 const { POST } = await import("../app/api/revalidate/route.ts");
-const { getInvestorBySlug, getInvestorSummaries, getPositions } = await import("./portfolio-data.ts");
+const { getInvestorBySlug, getInvestorSummaries, getPositions, getQuarterSummaries, getQuarterFilings } = await import("./portfolio-data.ts");
 const { getInvestorDirectory } = await import("./investor-directory-data.ts");
 const { getPortfolioChanges, getInvestorComparison } = await import("./portfolio-changes-data.ts");
-const { getStock, getStockOwnership, getStockLinks, getStockTickers } = await import("./stock-data.ts");
+const { getStock, getStockOwnership, getStockLinks, getStockTickers, getStockPage } = await import("./stock-data.ts");
 const { getHighlights } = await import("./research-highlights-data.ts");
+const { checkResearchCache } = await import("../../scripts/check-research-cache.mts");
+const { researchCacheConfiguration } = await import("./research-cache-config.ts");
 const { revalidateResearch } = await import("../../scripts/revalidate-research.mts");
 
 const secret = "offline-test-secret-".repeat(3);
@@ -79,13 +83,15 @@ function fixtures(): Record<string, Row[]> {
   return {
     investors: [{ id: "investor-a", name: "TEST MANAGER", display_name: "Test manager", cik: "0000000001", slug: "test-manager", segment: "active_manager" }],
     quarterly_portfolios: [previous, current].map(q => ({
-      investor_id: "investor-a", report_period: q.reportPeriod, value_usd: String(q.valueUsd), has_confidential_omissions: false,
+      investor_id: "investor-a", report_period: q.reportPeriod, value_usd: String(q.valueUsd), has_confidential_omissions: false, holding_row_count: 1, source_filing_count: 1,
     })),
     portfolio_positions: [previous, current].map((q, i) => ({
       investor_id: "investor-a", report_period: q.reportPeriod, reported_cusip: "123456789",
       reported_issuer: "TEST INC", reported_class: "COM", position_type: "long", quantity_type: "SH",
       quantity: String(100 + i * 50), value_usd: String(1000 + i * 500),
     })),
+    filings: [],
+    portfolio_filings: [],
     security_conversions: [],
     securities: [security],
     security_identifiers: ["cusip", "ticker"].map((type, i) => ({
@@ -96,15 +102,37 @@ function fixtures(): Record<string, Row[]> {
 }
 let tables = fixtures();
 let queries: URL[] = [];
+let responseBytes = 0;
 let fail: (url: URL) => boolean = () => false;
 let directoryResult = (rows: unknown[][]) => rows;
+let searchDatabase: PGlite | undefined;
+let searchResult = (value: unknown) => value;
+async function searchRpc(args: { p_search: string; p_offset: number; p_limit: number; p_on_date: string }) {
+  if (!searchDatabase) {
+    searchDatabase = new PGlite();
+    await searchDatabase.exec(`
+      create role anon; create role authenticated; create role service_role;
+      create table securities (id uuid, issuer_name text, listing_name text, share_class text, security_type text);
+      create table security_identifiers (id uuid, security_id uuid, identifier_type text,
+        identifier_value text, namespace text, valid_from date, valid_to date);
+    `);
+    await searchDatabase.exec(await readFile(new URL("../../supabase/migrations/20261129000000_stock_search.sql", import.meta.url), "utf8"));
+  }
+  await searchDatabase.exec("truncate securities, security_identifiers");
+  await searchDatabase.query("insert into securities select * from jsonb_populate_recordset(null::securities, $1)", [JSON.stringify(tables.securities)]);
+  await searchDatabase.query("insert into security_identifiers select * from jsonb_populate_recordset(null::security_identifiers, $1)", [JSON.stringify(tables.security_identifiers)]);
+  const result = await searchDatabase.query<{ result: unknown }>("select search_stocks($1, $2, $3, $4) as result",
+    [args.p_search, args.p_offset, args.p_limit, args.p_on_date]);
+  return searchResult(result.rows[0].result);
+}
 const originalFetch = globalThis.fetch;
-globalThis.fetch = async (input, init) => {
+const fixtureFetch: typeof fetch = async (input, init) => {
   const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
   assert.equal(url.origin, "https://research-cache-test.invalid", "Tests must never contact a live service");
   queries.push(url);
   if (fail(url)) return Response.json({ message: "offline statement timeout", code: "57014" }, { status: 500 });
   const table = url.pathname.split("/").at(-1)!;
+  if (url.pathname.endsWith("/rpc/search_stocks")) return Response.json(await searchRpc(JSON.parse(String(init?.body))));
   if (url.pathname.endsWith("/rpc/comparison_positions")) {
     const args = JSON.parse(String(init?.body));
     const positions = tables.portfolio_positions.filter(row => args.p_investor_ids.includes(row.investor_id)
@@ -130,6 +158,10 @@ globalThis.fetch = async (input, init) => {
     const dot = filter.indexOf(".");
     const op = filter.slice(0, dot), value = filter.slice(dot + 1);
     rows = rows.filter(row => {
+      if (op === "ilike") {
+        const field = key.startsWith("securities.") ? (row.securities as Row)?.[key.split(".")[1]] : row[key];
+        return String(field ?? "").toUpperCase().includes(value.replaceAll("*", "").toUpperCase());
+      }
       if (op === "in") return value.slice(1, -1).split(",").includes(String(row[key]));
       if (op === "eq") return String(row[key]) === value;
       if (op === "neq") return String(row[key]) !== value;
@@ -166,15 +198,22 @@ globalThis.fetch = async (input, init) => {
   return Response.json(data, { headers: { "Content-Range": `${offset}-${offset + data.length - 1}/${total}` } });
 };
 
+globalThis.fetch = async (input, init) => {
+  const response = await fixtureFetch(input, init);
+  const bytes = (await response.clone().arrayBuffer()).byteLength;
+  responseBytes += bytes;
+  return response;
+};
+
 beforeEach(async () => {
   process.env.RESEARCH_CACHE_SECRET = secret;
   process.env.SUPABASE_URL = "https://research-cache-test.invalid";
   process.env.SUPABASE_PUBLISHABLE_KEY = "sb_publishable_offline_fixture";
-  tables = fixtures(); queries = []; fail = () => false;
-  directoryResult = rows => rows;
+  tables = fixtures(); queries = []; responseBytes = 0; fail = () => false;
+  directoryResult = rows => rows; searchResult = value => value;
   assert.equal((await invalidate()).status, 200);
 });
-after(() => { globalThis.fetch = originalFetch; });
+after(async () => { globalThis.fetch = originalFetch; await searchDatabase?.close(); });
 
 test("independent requests reuse the real Next cache, including completed calculations", async () => {
   let reads = 0;
@@ -270,7 +309,7 @@ test("failed or incomplete directory summaries and stock links are not cached as
     directoryResult = transform;
     await assert.rejects(request(() => getInvestorDirectory(null)), /directory portfolio summar/);
   }
-  directoryResult = rows => rows;
+  directoryResult = rows => rows; searchResult = value => value;
   assert.equal((await request(() => getInvestorDirectory(null)))[0].positions?.total, 1);
 });
 
@@ -545,4 +584,203 @@ test("the post-import command uses a protected POST, never redirects credentials
   await assert.rejects(revalidateResearch({ ...env, RESEARCH_CACHE_SECRET: "" }, send), /random secret/);
   await assert.rejects(revalidateResearch(env, async () => new Response("", { status: 503 })), /HTTP 503/);
   await assert.rejects(revalidateResearch(env, async () => Response.json({})), /acknowledge/);
+});
+
+function broadSearchFixture(count = 2105) {
+  tables.securities = [];
+  tables.security_identifiers = [];
+  for (let i = 0; i < count; i++) {
+    const id = `00000000-0000-0000-0000-${String(i + 1).padStart(12, "0")}`;
+    const security = { id, issuer_name: `Alpha ${i}`, listing_name: `Alpha ${i} Common Stock`, share_class: null, security_type: "common" };
+    tables.securities.push(security);
+    for (const [j, type] of ["ticker", "cusip"].entries()) tables.security_identifiers.push({
+      id: `10000000-0000-0000-0000-${String(i * 2 + j + 1).padStart(12, "0")}`, security_id: id,
+      identifier_type: type, identifier_value: j ? String(i).padStart(9, "0") : `A${String(i).padStart(4, "0")}`,
+      namespace: j ? "" : "XNAS", valid_from: "2020-01-01", valid_to: null, securities: security,
+    });
+  }
+}
+
+test("fixture measurements: repeated quarter summaries, two stocks, and broad search pages", async (t) => {
+  const measure = async (read: () => Promise<unknown>) => {
+    queries = []; responseBytes = 0;
+    const value = await request(read);
+    return { value, reads: queries.length, bytes: responseBytes };
+  };
+  await request(() => getQuarterSummaries("investor-a"));
+  const repeat = await measure(() => getQuarterSummaries("investor-a"));
+  await invalidate();
+  const other = { ...stock, securityId: "security-b", ticker: "OTHER", cusips: [{ ...stock.cusips[0], cusip: "987654321" }] };
+  const stocks = await measure(async () => [await getStockOwnership(stock), await getStockOwnership(other)]);
+  broadSearchFixture();
+  const first = await measure(() => getStockPage("a", 0, 20));
+  const second = await measure(() => getStockPage("a", 20, 20));
+  assert.equal(repeat.reads, 0);
+  assert.equal(repeat.bytes, 0);
+  assert.equal(stocks.reads, 6);
+  for (const page of [first, second]) {
+    assert.equal(page.reads, 2);
+    assert.ok(page.bytes < 20_000);
+    assert.equal((page.value as { stocks: unknown[] }).stocks.length, 20);
+  }
+  assert.equal((first.value as { total: number }).total, 2105);
+  assert.equal((second.value as { total: number }).total, 2105);
+  t.diagnostic(JSON.stringify(Object.fromEntries(Object.entries({ repeat, stocks, first, second }).map(([key, { reads, bytes }]) => [key, { reads, bytes }]))));
+});
+
+test("configuration check and bounded diagnostics distinguish missing, invalid and oversized bypasses", async (t) => {
+  assert.equal(researchCacheConfiguration({}), "missing");
+  assert.equal(researchCacheConfiguration({ RESEARCH_CACHE_SECRET: "  short  " }), "invalid");
+  assert.equal(researchCacheConfiguration({ RESEARCH_CACHE_SECRET: ` ${secret} ` }), "ready");
+  assert.throws(() => checkResearchCache({}), /missing/);
+  assert.throws(() => checkResearchCache({ RESEARCH_CACHE_SECRET: "short" }), /invalid/);
+  checkResearchCache({ RESEARCH_CACHE_SECRET: secret });
+  const environment = process.env.NODE_ENV;
+  t.after(() => { if (environment === undefined) Reflect.deleteProperty(process.env, "NODE_ENV"); else Object.assign(process.env, { NODE_ENV: environment }); });
+  Object.assign(process.env, { NODE_ENV: "production" });
+  const messages: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => { messages.push(args); });
+  let reads = 0;
+  const read = cacheResearch("configuration-fixture", async () => ++reads);
+  delete process.env.RESEARCH_CACHE_SECRET;
+  await request(read); await request(read);
+  process.env.RESEARCH_CACHE_SECRET = "short";
+  await request(read); await request(read);
+  assert.equal(reads, 4);
+  assert.equal(messages.length, 2);
+  assert.match(String(messages[0]), /SECRET missing/);
+  assert.match(String(messages[1]), /SECRET invalid/);
+  process.env.RESEARCH_CACHE_SECRET = secret;
+  const value = "x".repeat(RESEARCH_CACHE_MAX_BYTES);
+  const oversized = cacheResearch("oversized-diagnostic", async () => value);
+  await request(oversized); await request(oversized);
+  assert.equal(messages.length, 3);
+  assert.match(String(messages[2]), /oversized result/);
+  assert.ok(!JSON.stringify(messages).includes(secret));
+  assert.ok(JSON.stringify(messages).length < 600);
+  Object.assign(process.env, { NODE_ENV: "development" });
+  delete process.env.RESEARCH_CACHE_SECRET;
+  await request(read);
+  assert.equal(reads, 5);
+  assert.equal(messages.length, 3, "Intentional uncached development stays quiet");
+});
+
+test("quarter and filing caches preserve financial states, stable keys and CIK fallback links", async () => {
+  tables.quarterly_portfolios[0].has_confidential_omissions = true;
+  tables.quarterly_portfolios[1].value_usd = "0";
+  tables.quarterly_portfolios[1].holding_row_count = 0;
+  tables.filings = [
+    { id: "original", investor_id: "investor-a", report_period: current.reportPeriod, accession_number: "0000000001-26-000001",
+      form_type: "13F-HR", amendment_type: "none", amendment_number: 0, filed_at: "2026-08-01", source_url: "https://www.sec.gov/Archives/edgar/data/42/example.txt" },
+    { id: "amendment", investor_id: "investor-a", report_period: current.reportPeriod, accession_number: "0000000001-26-000002",
+      form_type: "13F-HR/A", amendment_type: "restatement", amendment_number: 1, filed_at: "2026-08-02", source_url: "https://example.invalid/no-cik" },
+  ];
+  tables.portfolio_filings = [{ investor_id: "investor-a", report_period: current.reportPeriod, filing_id: "amendment" }];
+  const investor = (await request(() => getInvestorBySlug("test-manager")))!;
+  const read = async () => ({ summaries: await getQuarterSummaries(investor.id), filings: await getQuarterFilings(investor, current.reportPeriod) });
+  const original = await request(read);
+  assert.equal(original.summaries[0].confidentialOmissions, true);
+  assert.equal(original.summaries[1].valueUsd, 0);
+  assert.equal(original.summaries[1].amended, true);
+  assert.equal(original.filings[0].counted, false);
+  assert.equal(original.filings[1].counted, true);
+  assert.match(original.filings[0].secUrl, /\/data\/42\//);
+  assert.match(original.filings[1].secUrl, /\/data\/1\//);
+  const reads = queries.length;
+  assert.deepEqual(await request(read), original);
+  const renamed = await request(() => getQuarterFilings({ ...investor, name: "Renamed", cik: "0000000009" }, current.reportPeriod));
+  assert.match(renamed[0].secUrl, /\/data\/42\//);
+  assert.match(renamed[1].secUrl, /\/data\/9\//);
+  assert.equal(queries.length, reads, "Only stable investor ID and quarter key the underlying filing reads");
+  assert.deepEqual(await request(() => getQuarterSummaries("missing")), []);
+  assert.deepEqual(await request(() => getQuarterFilings(investor, "2025-12-31")), []);
+  tables.quarterly_portfolios[1].value_usd = "2500";
+  tables.filings[1].amendment_type = "new_holdings";
+  await invalidate();
+  const updated = await request(read);
+  assert.equal(updated.summaries[1].valueUsd, 2500);
+  assert.equal(updated.filings[1].amendmentType, "new_holdings");
+});
+
+test("two stock pages share full reporting references and refresh both derived results after correction", async () => {
+  const other = { ...stock, securityId: "security-b", cusips: [{ ...stock.cusips[0], cusip: "987654321" }] };
+  tables.quarterly_portfolios[0].has_confidential_omissions = true;
+  tables.quarterly_portfolios[1].value_usd = "0";
+  tables.security_conversions.push({ security_id: other.securityId, from_cusip: stock.cusips[0].cusip,
+    shares_per_share: "0.5", effective_date: "2026-04-01", description: "Fixture conversion" });
+  const first = await request(() => getStockOwnership(stock));
+  queries = [];
+  const second = await request(() => getStockOwnership(other));
+  assert.equal(queries.filter(url => /\/(investors|quarterly_portfolios)$/.test(url.pathname)).length, 0);
+  assert.deepEqual(second.reports, first.reports);
+  assert.equal(second.reports[0].confidentialOmissions, true);
+  assert.equal(second.reports[1].valueUsd, 0);
+  assert.equal(second.convertedFrom.length, 1);
+  assert.equal(second.conversions[0].sharesPerShare, 0.5);
+  tables.investors[0].display_name = "Corrected";
+  tables.quarterly_portfolios[0].has_confidential_omissions = false;
+  tables.quarterly_portfolios[1].value_usd = "12345";
+  await invalidate();
+  const corrected = await request(() => getStockOwnership(stock));
+  const correctedOther = await request(() => getStockOwnership(other));
+  assert.equal(corrected.investors[0].name, "Corrected");
+  assert.equal(corrected.reports[1].valueUsd, 12345);
+  assert.equal(corrected.reports[0].confidentialOmissions, false);
+  assert.deepEqual(correctedOther.reports, corrected.reports);
+});
+
+test("new shared caches never store incomplete later pages or failed filing reads", async () => {
+  tables.quarterly_portfolios = Array.from({ length: 1001 }, (_, i) => ({ ...tables.quarterly_portfolios[0], report_period: String(i).padStart(4, "0") }));
+  fail = url => url.pathname.endsWith("quarterly_portfolios") && url.searchParams.get("offset") === "1000";
+  await assert.rejects(request(() => getQuarterSummaries("investor-a")), /offline statement timeout/);
+  await assert.rejects(request(() => getStockOwnership(stock)), /offline statement timeout/);
+  fail = () => false;
+  assert.equal((await request(() => getQuarterSummaries("investor-a"))).length, 1001);
+  assert.equal((await request(() => getStockOwnership(stock))).reports.length, 1001);
+  const investor = (await request(() => getInvestorBySlug("test-manager")))!;
+  tables.filings = Array.from({ length: 1001 }, (_, i) => ({
+    id: String(i), investor_id: investor.id, report_period: current.reportPeriod,
+    accession_number: `0000000001-26-${String(i).padStart(6, "0")}`, form_type: "13F-HR", amendment_type: "none",
+    amendment_number: 0, filed_at: "2026-08-01", source_url: "https://example.invalid/filing",
+  }));
+  fail = url => url.pathname.endsWith("filings") && url.searchParams.get("offset") === "1000";
+  await assert.rejects(request(() => getQuarterFilings(investor, current.reportPeriod)), /offline statement timeout/);
+  fail = () => false;
+  assert.equal((await request(() => getQuarterFilings(investor, current.reportPeriod))).length, 1001);
+});
+
+test("stock search validates bounds, preserves totals past the end and rejects partial RPC results", async () => {
+  broadSearchFixture(3);
+  for (const [offset, limit] of [[-1, 20], [0.5, 20], [NaN, 20], [Infinity, 20], [2_147_483_648, 20], [0, 0], [0, 101], [0, 1.5]]) {
+    await assert.rejects(getStockPage("a", offset, limit), /pagination requires/);
+  }
+  assert.equal(queries.length, 0);
+  assert.deepEqual(await getStockPage("a", 100, 20), { stocks: [], total: 3 });
+  assert.deepEqual(await getStockPage("not-found", 0, 20), { stocks: [], total: 0 });
+  assert.equal((await getStockPage("%_*\\ a ", 0, 20)).stocks.length, 3);
+  assert.equal((await getStockPage("", 0, 20)).stocks.length, 3);
+  searchResult = () => ({ total: "3", rows: [] });
+  await assert.rejects(getStockPage("a", 0, 20), /incomplete stock search/);
+  searchResult = value => value;
+  assert.equal((await getStockPage("a", 0, 20)).stocks.length, 3);
+});
+
+test("search loads complete CUSIP histories only for selected securities and fails on incomplete reads", async () => {
+  broadSearchFixture(2);
+  const base = tables.security_identifiers[1];
+  for (let i = 1; i <= 1000; i++) tables.security_identifiers.push({ ...base,
+    id: `20000000-0000-0000-0000-${String(i).padStart(12, "0")}`, identifier_value: String(i + 10).padStart(9, "0"),
+  });
+  fail = url => url.pathname.endsWith("security_identifiers") && url.searchParams.get("offset") === "1000";
+  await assert.rejects(getStockPage("a", 0, 1), /offline statement timeout/);
+  fail = () => false;
+  queries = [];
+  const page = await getStockPage("a", 0, 1);
+  assert.equal(page.total, 2);
+  assert.equal(page.stocks.length, 1);
+  assert.equal(page.stocks[0].cusips.length, 1001);
+  const identifiers = queries.filter(url => url.pathname.endsWith("security_identifiers"));
+  assert.equal(identifiers.length, 2);
+  for (const url of identifiers) assert.equal(url.searchParams.get("security_id"), `in.(${base.security_id})`);
+  assert.deepEqual(identifiers.map(url => url.searchParams.get("offset")), ["0", "1000"]);
 });

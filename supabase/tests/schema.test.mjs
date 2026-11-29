@@ -716,3 +716,120 @@ test("display names, segments and listing names are checked, and the public can 
   assert.equal((await db.query("select listing_name from public.securities where id = $1", [security.id])).rows[0].listing_name,
     "Bank of America Corporation Common Stock");
 });
+
+async function searchableStock(ticker, overrides = {}) {
+  const stock = await insert("securities", {
+    issuer_name: overrides.issuer ?? `Example ${ticker}`, listing_name: overrides.listing ?? null,
+    share_class: "COM", security_type: "stock",
+  });
+  const identifier = await insert("security_identifiers", {
+    security_id: stock.id, identifier_type: "ticker", identifier_value: ticker, namespace: overrides.exchange ?? "XNAS",
+    valid_from: overrides.from ?? "2020-01-01", valid_to: overrides.to ?? null, source_reference: "offline fixture",
+  });
+  return { stock, identifier };
+}
+
+async function searchStocks(query, offset = 0, limit = 20, date = "2026-11-29") {
+  return (await db.query("select public.search_stocks($1, $2, $3, $4) as result", [query, offset, limit, date])).rows[0].result;
+}
+
+// Reproduce the former four matching paths and JavaScript merge/order, using the same SQL data.
+async function previousStockSearch(query) {
+  const text = query.replace(/[%_*\\]/g, "").trim();
+  const ticker = text.toUpperCase().replace(/[./]/g, "-");
+  const select = `select t.id as identifier_id, s.id, t.identifier_value as ticker, t.namespace,
+    s.issuer_name, s.listing_name, s.share_class, s.security_type
+    from public.security_identifiers t join public.securities s on s.id = t.security_id
+    where t.identifier_type = 'ticker' and t.valid_from <= '2026-11-29'
+      and (t.valid_to is null or t.valid_to > '2026-11-29') and `;
+  const paths = [
+    ["t.identifier_value ilike $1", `%${ticker}%`],
+    ["s.issuer_name ilike $1", `%${text}%`],
+    ["s.listing_name ilike $1", `%${text}%`],
+    ["exists (select 1 from public.security_identifiers c where c.security_id=s.id and c.identifier_type='cusip' and c.identifier_value=$1)", text.toUpperCase()],
+  ];
+  const matches = new Map();
+  for (const [where, value] of paths) {
+    for (const row of (await db.query(select + where + " order by t.id", [value])).rows) matches.set(row.id, row);
+  }
+  return [...matches.values()].sort((a, b) => Number(b.ticker === ticker) - Number(a.ticker === ticker)
+    || a.ticker.localeCompare(b.ticker) || a.namespace.localeCompare(b.namespace) || a.id.localeCompare(b.id))
+    .map(row => [row.id, row.ticker, row.namespace, row.issuer_name, row.listing_name, row.share_class, row.security_type]);
+}
+
+test("stock search preserves matching, deduplication, current identity, exact ranking and JavaScript ordering", async () => {
+  for (const ticker of ["A", "AA", "A-A", "A.A", "A/A", "A_A", "A$A", "A1", "Ä", "Z", "SS", "BRK-B"]) {
+    await searchableStock(ticker, { issuer: `Alpha ${ticker}`, listing: `Alpha ${ticker} Common Stock` });
+  }
+  const historical = await searchableStock("CURRENT", { issuer: "Different issuer", listing: "Listed name only" });
+  await insert("security_identifiers", {
+    security_id: historical.stock.id, identifier_type: "cusip", identifier_value: "OLD123456",
+    valid_from: "2000-01-01", valid_to: "2020-01-01", source_reference: "offline fixture",
+  });
+  await searchableStock("EXPIRED", { to: "2026-11-29" });
+  await searchableStock("FUTURE", { from: "2026-11-30" });
+  await searchableStock("TODAY", { from: "2026-11-29" });
+  // Equal tickers on different exchanges must retain their stable tie order.
+  await searchableStock("A", { exchange: "XNYS" });
+  for (const role of ["anon", "authenticated", "service_role"]) {
+    await db.exec(`set local role ${role}`);
+    for (const query of ["a", "A", "Alpha", "listed name", "old123456", "BRK.B", "BRK/B", "%_*\\ a ", "\t a\n", "\u00a0a\ufeff", "ß", "no matches", "EXPIRED", "FUTURE", "TODAY"]) {
+      const expected = await previousStockSearch(query);
+      const actual = await searchStocks(query, 0, 100);
+      assert.deepEqual(actual, { total: String(expected.length), rows: expected }, `${role}: ${query}`);
+      for (let offset = 0; offset <= expected.length + 3; offset += 3) {
+        assert.deepEqual(await searchStocks(query, offset, 3), { total: String(expected.length), rows: expected.slice(offset, offset + 3) });
+      }
+    }
+  }
+  const icu = (await db.query(`select v from unnest(array['A$A','A-A','Ä','Z']) v order by v collate "und-x-icu"`)).rows.map(row => row.v);
+  const binary = (await db.query(`select v from unnest(array['A$A','A-A','Ä','Z']) v order by v collate "C"`)).rows.map(row => row.v);
+  assert.deepEqual(icu, ["A$A", "A-A", "Ä", "Z"].sort((a, b) => a.localeCompare(b)));
+  assert.notDeepEqual(icu, binary, "The fixture must detect the default/binary collation mistake");
+});
+
+test("stock search bounds thousands of matches and returns the full count beyond the last page", async () => {
+  await db.exec(`
+    insert into public.securities (id, issuer_name, listing_name)
+      select ('00000000-0000-0000-0000-' || lpad(n::text, 12, '0'))::uuid, 'Alpha ' || n, 'Alpha common ' || n
+      from generate_series(1,2105) n;
+    insert into public.security_identifiers (security_id, identifier_type, identifier_value, namespace, valid_from, source_reference)
+      select id, 'ticker', 'A' || lpad(row_number() over (order by id)::text, 4, '0'), 'XNAS', '2020-01-01', 'offline fixture'
+      from public.securities;
+  `);
+  await db.exec("set local role anon");
+  const first = await searchStocks("a"), second = await searchStocks("a", 20);
+  assert.equal(first.total, "2105");
+  assert.equal(second.total, "2105");
+  assert.equal(first.rows.length, 20);
+  assert.equal(second.rows.length, 20);
+  assert.equal(new Set([...first.rows, ...second.rows].map(row => row[0])).size, 40);
+  assert.deepEqual([...first.rows, ...second.rows], (await previousStockSearch("a")).slice(0, 40));
+  assert.deepEqual(await searchStocks("a", 3000), { total: "2105", rows: [] });
+  assert.equal((await searchStocks("a", 0, 100)).rows.length, 100);
+});
+
+test("stock search validates bounds and uses the caller's permissions and RLS", async () => {
+  await searchableStock("VISIBLE");
+  await searchableStock("HIDDEN");
+  for (const args of [["a", -1, 20, "2026-11-29"], ["a", 0, 0, "2026-11-29"], ["a", 0, 101, "2026-11-29"],
+    ["a", null, 20, "2026-11-29"], ["a", 0, null, "2026-11-29"], [null, 0, 20, "2026-11-29"], ["a", 0, 20, null]]) {
+    await rejected("select public.search_stocks($1,$2,$3,$4)", args, /Search requires/);
+  }
+  const info = (await db.query(`select prosecdef, provolatile, proconfig from pg_proc
+    where oid = 'public.search_stocks(text,integer,integer,date)'::regprocedure`)).rows[0];
+  assert.equal(info.prosecdef, false);
+  assert.equal(info.provolatile, "s");
+  assert.ok(info.proconfig.includes("search_path=pg_catalog, public"));
+  await db.exec(`reset role;
+    create policy search_test_restriction on public.securities as restrictive for select to anon using (issuer_name <> 'Example HIDDEN');
+    create role search_test_outsider nologin;
+    grant usage on schema public to search_test_outsider;
+    set local role search_test_outsider;`);
+  await rejected("select public.search_stocks('Example',0,20,'2026-11-29')", [], /permission denied for function/);
+  await db.exec("set local role anon");
+  const result = await searchStocks("Example");
+  assert.equal(result.total, "1");
+  assert.equal(result.rows[0][1], "VISIBLE");
+  await rejected("update public.securities set issuer_name='changed'", [], /permission denied/);
+});

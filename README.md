@@ -232,7 +232,8 @@ package versions, Git history, dates or build information. See [AGENTS.md](AGENT
 On Vercel, the database variables are `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY`; the Supabase
 secret key never belongs in the web app. Server-side research caching also requires a separate
 `RESEARCH_CACHE_SECRET` and an explicit `npm run cache:invalidate` after imports or corrections.
-Caching stays disabled until that secret is configured. See [cache setup and measurements](docs/research-cache.md).
+`npm run build` checks this configuration before compiling; `npm run dev` can still run uncached.
+See [cache setup, search migration and measurements](docs/research-cache.md).
 
 Checks (offline; they never touch Supabase or SEC): `npm run test:db`, `npm run test:collectors`,
 `npm run test:web`, `npm run typecheck` and `npm run lint`. Read-only checks of the live data:

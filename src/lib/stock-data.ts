@@ -1,11 +1,12 @@
 import "server-only";
 import { cache } from "react";
 import { companyName, investorName, stockName } from "./names";
-import { load, PAGE_SIZE } from "./portfolio-data";
+import { load, loadAll, PAGE_SIZE } from "./portfolio-data";
 import { identifiesStock, lastQuarterBefore, type Conversion, type CusipPeriod } from "./stock";
 import { readOnlySupabase } from "./supabase";
 import type { ComparisonSecurity } from "./portfolio-changes";
 import { cacheResearch } from "./research-cache";
+export { loadAll } from "./portfolio-data";
 
 // A stock (one share class of one issuer) from the securities and security_identifiers tables.
 export type Stock = {
@@ -35,16 +36,6 @@ const IDENTIFIER_COLUMNS = "security_id, identifier_type, identifier_value, name
 const today = () => new Date().toISOString().slice(0, 10);
 const validOn = (row: { valid_from: string; valid_to: string | null }, date: string) =>
   row.valid_from <= date && (row.valid_to === null || date < row.valid_to);
-
-// Every page of a query whose results can exceed one response.
-export async function loadAll<T>(page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, what: string) {
-  const rows: T[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const data = await load<T[]>(page(from, from + PAGE_SIZE - 1), what);
-    rows.push(...data);
-    if (data.length < PAGE_SIZE) return rows;
-  }
-}
 
 // Bound both URL size and concurrency when matching a large portfolio's identifiers.
 export async function loadInBatches<T>(values: string[], read: (batch: string[]) => Promise<T[]>): Promise<T[]> {
@@ -122,15 +113,18 @@ function currentTickers(count?: "exact") {
     .or(`valid_to.is.null,valid_to.gt.${date}`);
 }
 
-const byTicker = (a: TickerRow, b: TickerRow) =>
-  a.identifier_value.localeCompare(b.identifier_value) || a.namespace.localeCompare(b.namespace) || a.security_id.localeCompare(b.security_id);
+export const MAX_STOCK_PAGE_SIZE = 100;
+type StockSearchRow = [string, string, string, string, string | null, string | null, string];
 
 export type StockPage = { stocks: Stock[]; total: number };
 
 // One page of stocks by ticker, and how many there are. A search finds tickers and company names that
-// contain the text, and exact CUSIPs, across all stocks. The database does the matching, so only the
-// matches' tickers and the page's stocks are loaded.
+// contain the text, and exact CUSIPs, across all stocks. Matching, counting and paging run in SQL.
 export async function getStockPage(search: string, offset: number, limit: number): Promise<StockPage> {
+  if (!Number.isInteger(offset) || offset < 0 || offset > 2_147_483_647
+    || !Number.isInteger(limit) || limit < 1 || limit > MAX_STOCK_PAGE_SIZE) {
+    throw new Error("Stock pagination requires a nonnegative integer offset and page size between 1 and 100");
+  }
   const db = readOnlySupabase();
   // Wildcard characters would change what a search matches.
   const text = search.replace(/[%_*\\]/g, "").trim();
@@ -147,33 +141,30 @@ export async function getStockPage(search: string, offset: number, limit: number
     rows = page.data;
     total = page.count ?? 0;
   } else {
-    const [tickerMatches, nameMatches, listedNameMatches, cusipMatches] = await Promise.all([
-      loadAll<TickerRow>((from, to) => currentTickers().ilike("identifier_value", `*${text.toUpperCase().replace(/[./]/g, "-")}*`)
-        .order("id").range(from, to).overrideTypes<TickerRow[], TickerRows>(), "stocks by ticker"),
-      loadAll<TickerRow>((from, to) => currentTickers().ilike("securities.issuer_name", `*${text}*`)
-        .order("id").range(from, to).overrideTypes<TickerRow[], TickerRows>(), "stocks by name"),
-      loadAll<TickerRow>((from, to) => currentTickers().ilike("securities.listing_name", `*${text}*`)
-        .order("id").range(from, to).overrideTypes<TickerRow[], TickerRows>(), "stocks by listed name"),
-      load<{ security_id: string }[]>(db.from("security_identifiers").select("security_id")
-        .eq("identifier_type", "cusip").eq("identifier_value", text.toUpperCase()), "stocks by CUSIP"),
-    ]);
-    const cusipSecurities = [...new Set(cusipMatches.map((row) => row.security_id))];
-    const byCusip = cusipSecurities.length === 0 ? [] : await load<TickerRow[]>(
-      currentTickers().in("security_id", cusipSecurities).overrideTypes<TickerRow[], TickerRows>(),
-      "stocks by CUSIP",
-    );
-    const matches = new Map([...tickerMatches, ...nameMatches, ...listedNameMatches, ...byCusip].map((row) => [row.security_id, row]));
-    const exactTicker = text.toUpperCase().replace(/[./]/g, "-");
-    const sorted = [...matches.values()].sort((a, b) => Number(b.identifier_value === exactTicker) - Number(a.identifier_value === exactTicker) || byTicker(a, b));
-    rows = sorted.slice(offset, offset + limit);
-    total = sorted.length;
+    const date = today();
+    const result = await load<{ total: string; rows: StockSearchRow[] }>(db.rpc("search_stocks", {
+      p_search: text, p_offset: offset, p_limit: limit, p_on_date: date,
+    }), "stock search");
+    if (!result || !/^\d+$/.test(result.total) || !Number.isSafeInteger(Number(result.total))
+      || !Array.isArray(result.rows) || result.rows.length !== Math.min(limit, Math.max(0, Number(result.total) - offset))
+      || result.rows.some(row => !Array.isArray(row) || row.length !== 7
+        || [0, 1, 2, 3, 6].some(index => typeof row[index] !== "string")
+        || [4, 5].some(index => row[index] !== null && typeof row[index] !== "string"))
+      || new Set(result.rows.map(row => row[0])).size !== result.rows.length) {
+      throw new Error("Invalid or incomplete stock search result");
+    }
+    total = Number(result.total);
+    rows = result.rows.map(([id, ticker, namespace, issuer_name, listing_name, share_class, security_type]) => ({
+      security_id: id, identifier_type: "ticker", identifier_value: ticker, namespace, valid_from: date, valid_to: null,
+      securities: { id, issuer_name, listing_name, share_class, security_type },
+    }));
   }
   if (rows.length === 0) return { stocks: [], total };
-  const cusips = await load<IdentifierRow[]>(
-    db.from("security_identifiers").select(IDENTIFIER_COLUMNS)
-      .eq("identifier_type", "cusip").in("security_id", rows.map((row) => row.security_id)),
+  const cusips = await loadInBatches(rows.map(row => row.security_id), batch => loadAll<IdentifierRow>(
+    (from, to) => db.from("security_identifiers").select(IDENTIFIER_COLUMNS)
+      .eq("identifier_type", "cusip").in("security_id", batch).order("id").range(from, to),
     "CUSIPs",
-  );
+  ));
   const stocks = rows.map((row) => toStock(row.securities, [row, ...cusips.filter((cusip) => cusip.security_id === row.security_id)]));
   return { stocks: stocks.filter((stock): stock is Stock => stock !== null), total };
 }
@@ -276,20 +267,38 @@ const toPosition = (row: PositionRow): StockPosition => ({
   valueUsd: Number(row.value_usd),
 });
 
-// Every tracked investor's reported positions in the stock, in every quarter. The database selects
-// the stock's rows by CUSIP (portfolio_positions), so whole portfolios are never downloaded.
-export const getStockOwnership = cacheResearch("stock-ownership", async (stock: Stock): Promise<StockOwnership> => {
+// Reporting coverage is common to every stock. Keep confidential omissions and all quarters.
+const getOwnershipReferences = cacheResearch("ownership-references", async () => {
   const db = readOnlySupabase();
-  const cusips = [...new Set(stock.cusips.map((period) => period.cusip))];
-  const [investors, reports, positions, conversions] = await Promise.all([
-    load<{ id: string; name: string; display_name: string | null; slug: string }[]>(
-      db.from("investors").select("id, name, display_name, slug"), "investors"),
+  const [investors, reports] = await Promise.all([
+    loadAll<{ id: string; name: string; display_name: string | null; slug: string }>(
+      (from, to) => db.from("investors").select("id, name, display_name, slug").order("id").range(from, to), "investors"),
     loadAll<{ investor_id: string; report_period: string; value_usd: string; has_confidential_omissions: boolean }>(
       (from, to) => db.from("quarterly_portfolios")
         .select("investor_id, report_period, value_usd::text, has_confidential_omissions")
         .order("investor_id").order("report_period").range(from, to),
       "quarterly portfolios",
     ),
+  ]);
+  return {
+    investors: investors
+      .map((row) => ({ id: row.id, name: investorName({ displayName: row.display_name, name: row.name }), slug: row.slug }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
+    reports: reports.map((row) => ({
+      investorId: row.investor_id,
+      reportPeriod: row.report_period,
+      valueUsd: Number(row.value_usd),
+      confidentialOmissions: row.has_confidential_omissions,
+    })),
+  };
+});
+
+// Every tracked investor's reported positions in the stock, in every quarter. The database selects
+// the stock's rows by CUSIP (portfolio_positions), so whole portfolios are never downloaded.
+const getStockOwnershipPositions = cacheResearch("stock-ownership-positions", async (stock: Stock): Promise<Omit<StockOwnership, "investors" | "reports">> => {
+  const db = readOnlySupabase();
+  const cusips = [...new Set(stock.cusips.map((period) => period.cusip))];
+  const [positions, conversions] = await Promise.all([
     cusips.length === 0 ? [] : loadAll<PositionRow>(
       (from, to) => db.from("portfolio_positions")
         .select(POSITION_COLUMNS)
@@ -317,15 +326,6 @@ export const getStockOwnership = cacheResearch("stock-ownership", async (stock: 
   const all = positions.map(toPosition);
   const confirmed = (position: StockPosition) => identifiesStock(stock.cusips, position.cusip, position.reportPeriod);
   return {
-    investors: investors
-      .map((row) => ({ id: row.id, name: investorName({ displayName: row.display_name, name: row.name }), slug: row.slug }))
-      .sort((a, b) => a.name.localeCompare(b.name)),
-    reports: reports.map((row) => ({
-      investorId: row.investor_id,
-      reportPeriod: row.report_period,
-      valueUsd: Number(row.value_usd),
-      confidentialOmissions: row.has_confidential_omissions,
-    })),
     positions: all.filter(confirmed),
     unconfirmed: all.filter((position) => !confirmed(position)),
     conversions: conversions.map((row) => ({
@@ -337,3 +337,9 @@ export const getStockOwnership = cacheResearch("stock-ownership", async (stock: 
     convertedFrom: convertedFrom.map(toPosition),
   };
 });
+
+export async function getStockOwnership(stock: Stock): Promise<StockOwnership> {
+  // Sibling caches: Next bypasses nested unstable_cache reads during an outer cache fill.
+  const [references, positions] = await Promise.all([getOwnershipReferences(), getStockOwnershipPositions(stock)]);
+  return { ...references, ...positions };
+}

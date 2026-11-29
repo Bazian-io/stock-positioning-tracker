@@ -2,7 +2,8 @@
 
 The server caches investor summaries, the Investors directory, stock ownership, calculated quarter-to-quarter portfolio
 changes, same-quarter investor comparisons, compact homepage highlights, single stock and investor lookups, and the
-sitemap's ticker list with Next's `unstable_cache`.
+sitemap's ticker list, dashboard quarter summaries and filing rows with Next's `unstable_cache`.
+Stock ownership uses separate caches for shared reporting references and stock-specific positions.
 It uses Vercel's managed Data Cache without enabling Cache Components or adding a service.
 React `cache()` still handles the existing within-request metadata lookups.
 
@@ -33,7 +34,8 @@ describe the corresponding offline reads, not a measurement of current productio
 
 The homepage entry contains the same six selected highlights and coverage counts, rather than all
 managers' intermediate comparisons. Its financial ranking rules and rendered content are unchanged.
-Individual quarter summaries measured only 142–2,773 bytes; they are left uncached in this phase.
+Individual quarter summaries measured only 142–2,773 bytes; they were left uncached at that stage
+and are now cached as described below.
 These are the original, unencoded sizes. The large results now use the bounded encoding below.
 
 ## Large comparison improvements
@@ -108,8 +110,14 @@ percentage is claimed.
 ## Enabling and invalidating (requires a separately approved release)
 
 No actual credentials or Vercel settings are changed by this implementation. Caching remains disabled
-until `RESEARCH_CACHE_SECRET` is configured with a cryptographically random secret of at least 32
-characters. **Next.js does not require this secret**: this is our deliberate deployment safety policy
+at runtime until `RESEARCH_CACHE_SECRET` is configured with a cryptographically random secret of at least 32
+characters after trimming. `npm run build` now runs `npm run check:config` first and fails with a
+sanitized missing/invalid configuration message. The check uses the same validation as the cache,
+makes no network requests, and never prints the secret. `npm run dev` can still intentionally run
+uncached. A production runtime that loses its configuration continues uncached with a warning,
+at most once per reason/loader/process; oversized-result bypasses have a separate warning.
+
+**Next.js does not require this secret**: this is our deliberate deployment safety policy
 so caching cannot be enabled before secure manual invalidation is available. The secret authenticates
 the endpoint; it does not encrypt the financial data. Put the same value in the server environment and local `.env.local` used
 by the invalidation command. Never expose it in client code, a URL, a command argument or logs.
@@ -143,13 +151,11 @@ throwing. Check server warnings and retry if necessary. Call once per batch, not
 
 ### Required release order
 
-The new code depends on **two unapplied local migrations**:
-`supabase/migrations/20261110000000_comparison_positions.sql` and
-`supabase/migrations/20261111000000_directory_portfolio_summaries.sql`. After separate approval, back up the
-database and apply those migrations before deploying the application. They are additive and compatible
-with the old code and request a PostgREST schema-cache reload. Confirm each new function is
-available, configure the invalidation credentials, then deploy behind protection and verify one
-bounded comparison and directory request. No live migration, credential configuration or deployment is performed here.
+The application requires `20261110000000_comparison_positions.sql`,
+`20261111000000_directory_portfolio_summaries.sql`, and the new
+`20261129000000_stock_search.sql`. The last migration is prepared locally and has not been applied
+by this change. The production status of the earlier migrations was not checked; older notes
+calling them unapplied are historical. Follow the release steps below before deploying.
 
 The directory batches its counts and largest holdings, then caches its complete display data.
 See [directory performance and validation](investor-directory-performance.md).
@@ -195,8 +201,9 @@ the firewall rules are the protection against the others.
 Fresh hits skip Supabase reads and the calculations inside the cached loaders. In particular,
 homepage ranking and eligible portfolio-change grouping/split calculations are reused. Stock ownership
 hits skip downloads and normalization, but the stock page still builds its series and renders on each
-request. The dashboard's quarter summaries, holdings, filings and stock links (8 requests per view), the
-stocks list and search remain uncached. Every dynamic page still invokes a function; this is not
+request. Dashboard holdings and stock links, the stocks list and search remain uncached;
+quarter summaries and filing rows now reuse the research cache. The earlier eight-request
+dashboard figure above is a historical measurement, not the new request budget. Every dynamic page still invokes a function; this is not
 full-page/CDN caching.
 
 The offline tests use the installed Next IncrementalCache and invalidation implementation, with fresh
@@ -220,3 +227,111 @@ References: [Next.js caching API](https://nextjs.org/docs/app/api-reference/func
 [tag expiry](https://nextjs.org/docs/app/api-reference/functions/revalidateTag),
 [Vercel cache limits](https://vercel.com/docs/caching/runtime-cache/data-cache),
 [Vercel cache usage](https://vercel.com/docs/runtime-cache#pricing).
+
+
+## November 29: bounded search and shared references
+
+`getQuarterSummaries` caches by investor ID. The underlying filing reads cache by investor ID and
+quarter; SEC URL formatting stays outside that cache so the source CIK and investor fallback CIK
+remain correct. Paginated reads retain complete inputs and throw if any page fails.
+
+Ownership now combines two sibling caches: one common investor/report dataset (including every
+reported quarter and `has_confidential_omissions`) and one stock-specific dataset with positions,
+uncertain positions and conversions. The installed Next 16.4.3 implementation bypasses nested
+`unstable_cache` lookups during an outer fill; nesting the shared loader inside the old ownership
+cache did not save reads. The tests exercise the sibling arrangement with the actual Next cache.
+Both entries share the existing tag and daily policy. The internal key version is now `v3`.
+
+`getStockPage` uses `search_stocks(text, integer, integer, date)` for non-empty searches. The RPC
+returns exact total plus compact rows for only one page. Matching, deduplication, ranking and
+pagination happen in SQL with caller permissions. The page-size cap is 100 (current callers request
+20 or 50), and offsets must be nonnegative 32-bit integers. Empty search keeps its existing database
+pagination. CUSIP histories are loaded completely, in batches, only for the selected securities.
+Arbitrary search results are not persistently cached.
+
+The migration explicitly uses `und-x-icu` ordering rather than the database default. Tests compare
+SQL results to the previous JavaScript merge/sort, including punctuation, Unicode, multiple exchanges,
+historical CUSIPs and date boundaries. They demonstrate that binary `C` ordering would differ.
+If a security has multiple eligible current ticker identifiers, match-path precedence is preserved
+and identifier ID breaks ties; the old CUSIP query had no explicit tie order. Check the production
+ICU collation is available before applying the migration. No index, table, policy or financial
+calculation is replaced.
+
+Holdings continue to paginate in the database. `getStockLinks` remains uncached: its inputs vary
+with holdings search/sort/pages, so caching arbitrary CUSIP combinations would add many keys for
+little benefit in this low-traffic project. The directory still caches its completed result. No
+fingerprints, collector changes, rate limiting, new service or telemetry storage were added.
+
+### Fixture measurements
+
+Measured before and after against the same synthetic fixtures, with all external destinations
+blocked. These are summed UTF-8 JSON response-body bytes from the fixture transport, excluding HTTP
+headers and transport compression; they are **not provider-billed egress or monthly projections**.
+The test is `fixture measurements` in `src/lib/research-cache.test.mts`.
+
+| Operation | Before requests | After requests | Before bytes | After bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Repeat quarter summaries after one initial load | 2 | 0 | 267 | 0 |
+| Two different stocks, initially cold | 8 | 6 | 985 | 663 |
+| Broad search, first 20 results | 11 | 2 | 2,150,147 | 5,486 |
+| Same search, second 20 results | 11 | 2 | 2,150,147 | 5,506 |
+
+The ownership fixture has one investor and two quarters, two positions in the first stock and no
+positions in the second. The second stock skips the common reference reads but still reads its own
+positions and conversions. The search fixture has 2,105 securities, each matching ticker, issuer
+and listing-name paths, and one CUSIP each. Each new search page uses one RPC plus one identifiers
+request; longer selected CUSIP histories need additional bounded reads. Old measurements were
+captured before modifying the loaders. New web tests execute the real search SQL in local PGlite;
+full schema tests separately exercise RLS, privileges and result equivalence.
+
+Verification on Node 24.7.0 and Next 16.4.3: 83 web tests, 36 database tests, TypeScript, ESLint, and a
+production webpack build with synthetic configuration and outbound networking disabled. Production
+cache configuration, migration state, actual request volume and billing remain unverified.
+
+### Release steps (not performed)
+
+1. Use Node 24 for the repository scripts. Configure a random, server-only `RESEARCH_CACHE_SECRET`
+   of at least 32 trimmed characters in the deployment's build and runtime environments. Keep the
+   same secret in the local invalidation environment. Keep `SUPABASE_URL` and
+   `SUPABASE_PUBLISHABLE_KEY` server-only; do not add a collector secret to the web deployment.
+2. Run `npm run check:config` in the intended environment. Configure the hosting build command as
+   `npm run build` so the prebuild check runs; invoking `next build` directly skips that check.
+   Local development can continue with `npm run dev` and no cache secret.
+3. Confirm the intended project and installed Supabase CLI version. For CLI v3, review pending
+   migrations using the explicit project target below. These are future release commands, not
+   commands executed during development. Use the matching CLI help if using an older release.
+
+   ```sh
+   supabase --version
+   supabase db push --remote=YOUR_PROJECT_REF --dry-run
+   ```
+
+   CLI v3 requires an explicit remote target for database operations; see the
+   [official target-selection documentation](https://supabase.com/docs/guides/local-development/local-and-hosted-projects).
+   Confirm the pending list contains only reviewed migrations. Verify `und-x-icu` exists and the
+   older comparison/directory RPCs are present or included in the approved migration list.
+4. Take and verify the required backup with the existing backup procedure. Obtain fresh approval
+   for the concrete pending migration operation, then apply it:
+
+   ```sh
+   supabase db push --remote=YOUR_PROJECT_REF
+   ```
+
+   The new migration is `supabase/migrations/20261129000000_stock_search.sql`. It is additive,
+   read-only at execution time, and requests a PostgREST schema reload. Do not deploy the search
+   caller until this RPC is available to the publishable-key role.
+5. After deployment authorization, deploy the application. Perform a bounded first/repeated loader
+   check and first/second search-page check. Confirm runtime configuration and cache invalidation
+   access without printing credentials. Do not crawl the whole site to warm it.
+6. Continue `npm run cache:invalidate` after approved data corrections/import batches. It uses
+   `RESEARCH_APP_URL` and, when required, `VERCEL_AUTOMATION_BYPASS_SECRET`. No collector changes
+   or automatic database writes are introduced by this release.
+
+### Rollback
+
+Redeploy the previous application revision; leave the additive search function and migration
+history in place. It is compatible with the previous app and changes no source data. Keep the
+cache secret configured. Once the rollback and any in-flight requests settle, use authenticated
+`npm run cache:invalidate` to expire both old and new tagged results; the internal cache version
+also separates their keys. Rollback restores the former search transfer cost, so investigate the
+regression before another release. Do not reset the database or remove validated filings.

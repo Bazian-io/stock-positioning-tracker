@@ -5,7 +5,9 @@
   "description": "Research institutional ownership and short-interest trends in U.S.-listed stocks.",
   "scripts": {
     "dev": "next dev",
+    "prebuild": "npm run check:config",
     "build": "next build",
+    "check:config": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --env-file-if-exists=.env.local scripts/check-research-cache.mts",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

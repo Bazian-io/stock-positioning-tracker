@@ -55,6 +55,16 @@ export async function load<T>(request: PromiseLike<{ data: T | null; error: { me
   return data as T;
 }
 
+// Every page of a query whose results can exceed one response.
+export async function loadAll<T>(page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, what: string) {
+  const rows: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const data = await load<T[]>(page(from, from + PAGE_SIZE - 1), what);
+    rows.push(...data);
+    if (data.length < PAGE_SIZE) return rows;
+  }
+}
+
 // Loaded once per request, for both the page and its metadata, and kept in the research cache
 // between requests. An unknown slug is not cached, so an investor appears as soon as it is added.
 export const getInvestorBySlug = cache(cacheResearch("investor", async (slug: string): Promise<Investor | null> => {
@@ -107,24 +117,24 @@ export const getInvestorSummaries = cacheResearch("investor-summaries", async ()
 
 // One row per quarter from the quarterly_portfolios research view, oldest first. Each value
 // already applies amendments: the latest original or restatement plus later new holdings.
-export async function getQuarterSummaries(investorId: string): Promise<QuarterSummary[]> {
+export const getQuarterSummaries = cacheResearch("quarter-summaries", async (investorId: string): Promise<QuarterSummary[]> => {
   const db = readOnlySupabase();
   const [rows, amendments] = await Promise.all([
-    load<{
+    loadAll<{
       report_period: string;
       value_usd: string;
       holding_row_count: number;
       source_filing_count: number;
       has_confidential_omissions: boolean;
-    }[]>(
+    }>((from, to) =>
       db.from("quarterly_portfolios")
         .select("report_period, value_usd::text, holding_row_count, source_filing_count, has_confidential_omissions")
         .eq("investor_id", investorId)
-        .order("report_period"),
+        .order("report_period").range(from, to),
       "quarterly portfolios",
     ),
-    load<{ report_period: string }[]>(
-      db.from("filings").select("report_period").eq("investor_id", investorId).eq("form_type", "13F-HR/A"),
+    loadAll<{ report_period: string }>((from, to) =>
+      db.from("filings").select("report_period").eq("investor_id", investorId).eq("form_type", "13F-HR/A").order("id").range(from, to),
       "amendments",
     ),
   ]);
@@ -137,7 +147,7 @@ export async function getQuarterSummaries(investorId: string): Promise<QuarterSu
     amended: amendedPeriods.has(row.report_period),
     confidentialOmissions: row.has_confidential_omissions,
   }));
-}
+});
 
 export type PositionPage = {
   positions: Position[]; // The requested page, in the selected order.
@@ -224,10 +234,10 @@ export async function getPositions(
 }
 
 // The SEC filings stored for one quarter, marking which ones the reported holdings use.
-export async function getQuarterFilings(investor: Investor, reportPeriod: string): Promise<QuarterFiling[]> {
+const getQuarterFilingRows = cacheResearch("quarter-filings", async (investorId: string, reportPeriod: string) => {
   const db = readOnlySupabase();
   const [filings, counted] = await Promise.all([
-    load<{
+    loadAll<{
       id: string;
       accession_number: string;
       form_type: string;
@@ -235,19 +245,24 @@ export async function getQuarterFilings(investor: Investor, reportPeriod: string
       amendment_number: number;
       filed_at: string;
       source_url: string;
-    }[]>(
+    }>((from, to) =>
       db.from("filings")
         .select("id, accession_number, form_type, amendment_type, amendment_number, filed_at, source_url")
-        .eq("investor_id", investor.id)
+        .eq("investor_id", investorId)
         .eq("report_period", reportPeriod)
-        .order("filed_at"),
+        .order("filed_at").order("id").range(from, to),
       "filings",
     ),
-    load<{ filing_id: string }[]>(
-      db.from("portfolio_filings").select("filing_id").eq("investor_id", investor.id).eq("report_period", reportPeriod),
+    loadAll<{ filing_id: string }>((from, to) =>
+      db.from("portfolio_filings").select("filing_id").eq("investor_id", investorId).eq("report_period", reportPeriod).order("filing_id").range(from, to),
       "portfolio filings",
     ),
   ]);
+  return { filings, counted };
+});
+
+export async function getQuarterFilings(investor: Investor, reportPeriod: string): Promise<QuarterFiling[]> {
+  const { filings, counted } = await getQuarterFilingRows(investor.id, reportPeriod);
   const countedIds = new Set(counted.map((row) => row.filing_id));
   return filings.map((filing) => ({
     accessionNumber: filing.accession_number,

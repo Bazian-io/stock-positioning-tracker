@@ -95,6 +95,12 @@ the same views and ordering as dashboard holdings. Its local migration
 `20261111000000_directory_portfolio_summaries.sql` also requires approval before application.
 See [directory measurements](../docs/investor-directory-performance.md).
 
+The read-only `search_stocks(text, integer, integer, date)` function performs stock matching,
+deduplication, exact counting and pagination before transfer. It returns at most 100 compact rows
+and an exact total even past the last page, using caller permissions and explicit ICU ordering.
+The additive `20261129000000_stock_search.sql` migration requires separate approval before applying;
+production status has not been checked. See [release steps and local measurements](../docs/research-cache.md#november-29-bounded-search-and-shared-references).
+
 For comparisons, join on investor, reporting periods and security identity,
 keeping share class, quantity type and long/put/call positions separate.
 Retain unmapped rows in totals and report incomplete mapping coverage.
