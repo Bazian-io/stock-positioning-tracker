@@ -29,7 +29,7 @@
 /* One card per version. Each lists its own updates, so the lists are not paired row by row. */
 .versions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
   gap: 16px;
   align-items: start;
 }
