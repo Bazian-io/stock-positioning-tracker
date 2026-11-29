@@ -31,7 +31,7 @@ const { POST } = await import("../app/api/revalidate/route.ts");
 const { getInvestorBySlug, getInvestorSummaries, getPositions, getQuarterSummaries, getQuarterFilings } = await import("./portfolio-data.ts");
 const { getInvestorDirectory } = await import("./investor-directory-data.ts");
 const { getPortfolioChanges, getInvestorComparison } = await import("./portfolio-changes-data.ts");
-const { getStock, getStockOwnership, getStockLinks, getStockTickers, getStockPage } = await import("./stock-data.ts");
+const { getStock, getStockOwnership, getStockLinks, getStockTickers, getStockPage, getStockDirectoryOwnership } = await import("./stock-data.ts");
 const { getHighlights } = await import("./research-highlights-data.ts");
 const { checkResearchCache } = await import("../../scripts/check-research-cache.mts");
 const { researchCacheConfiguration } = await import("./research-cache-config.ts");
@@ -783,4 +783,53 @@ test("search loads complete CUSIP histories only for selected securities and fai
   assert.equal(identifiers.length, 2);
   for (const url of identifiers) assert.equal(url.searchParams.get("security_id"), `in.(${base.security_id})`);
   assert.deepEqual(identifiers.map(url => url.searchParams.get("offset")), ["0", "1000"]);
+});
+
+test("stock rows batch selected shares, keep gaps and zeros distinct, and reuse the page summary", async () => {
+  const vacated = { ...stock, securityId: "other", cusips: [{ ...stock.cusips[0], cusip: "987654321" }] };
+  const previousPosition = tables.portfolio_positions[0];
+  tables.portfolio_positions.push(
+    { ...previousPosition, reported_cusip: vacated.cusips[0].cusip },
+    { ...previousPosition, position_type: "call", quantity: "999", value_usd: "99999" },
+  );
+  const data = await request(() => getStockDirectoryOwnership([stock, vacated]));
+  assert.equal(data.selected, current.reportPeriod);
+  const summary = data.summaries[stock.securityId];
+  assert.deepEqual(summary.trend.map(point => point.count), [null, null, 1, 1]);
+  assert.equal(summary.count, 1);
+  assert.equal(summary.valueUsd, 1500);
+  assert.equal(summary.largest?.name, "Test manager");
+  assert.deepEqual(summary.activity, { opened: 0, added: 1, trimmed: 0, exited: 0 });
+  assert.deepEqual(data.summaries.other.activity, { opened: 0, added: 0, trimmed: 0, exited: 1 });
+  assert.equal(data.summaries.other.valueUsd, 0);
+  assert.equal(data.summaries.other.largest, null);
+  assert.equal(queries.filter(url => url.pathname.endsWith("/portfolio_positions")).length, 1);
+  queries = [];
+  assert.deepEqual(await request(() => getStockDirectoryOwnership([stock, vacated])), data);
+  assert.equal(queries.length, 0);
+  const earlier = await request(() => getStockDirectoryOwnership([stock], previous.reportPeriod));
+  assert.equal(earlier.summaries[stock.securityId].valueUsd, 1000);
+  assert.equal(earlier.summaries[stock.securityId].activity, null);
+});
+
+test("stock rows exclude converted shares and distinguish an unconfirmed or confidential quarter", async () => {
+  const alias = stock.cusips[0].cusip;
+  const oldCusip = "999999999";
+  tables.portfolio_positions[0].reported_cusip = oldCusip;
+  tables.security_conversions.push({ security_id: stock.securityId, from_cusip: oldCusip,
+    effective_date: "2026-04-01", shares_per_share: "1.5", description: "Conversion" });
+  const first = await request(() => getStockDirectoryOwnership([stock]));
+  assert.deepEqual(first.summaries[stock.securityId].activity, { opened: 0, added: 0, trimmed: 0, exited: 0 });
+  assert.equal(queries.filter(url => url.pathname.endsWith("/portfolio_positions")).length, 2);
+  tables.quarterly_portfolios[0].has_confidential_omissions = true;
+  await invalidate();
+  const confidential = (await request(() => getStockDirectoryOwnership([stock]))).summaries[stock.securityId];
+  assert.equal(confidential.trend[2].count, null);
+  assert.equal(confidential.activity, null);
+  tables.portfolio_positions[0].reported_cusip = alias;
+  const limited = { ...stock, cusips: [{ ...stock.cusips[0], validFrom: current.reportPeriod }] };
+  await invalidate();
+  const unclear = await request(() => getStockDirectoryOwnership([limited], previous.reportPeriod));
+  assert.equal(unclear.summaries[stock.securityId].count, null);
+  assert.equal(unclear.summaries[stock.securityId].valueUsd, null);
 });

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { createContext, use, useTransition, type ReactNode } from "react";
+import { createContext, use, useCallback, useTransition, type ReactNode } from "react";
 import styles from "./dashboard.module.css";
 
 type QuarterNavigationState = {
@@ -43,12 +43,15 @@ export function PendingFrame({ children }: { children: ReactNode }) {
 
 export function QuarterSelect({ quarters, selected }: { quarters: { value: string; label: string }[]; selected: string }) {
   const { showQuarter } = useQuarterNavigation();
+  // Synchronize back/forward navigation without replacing the focused native control.
+  const syncSelected = useCallback((select: HTMLSelectElement | null) => {
+    if (select) select.value = selected;
+  }, [selected]);
   return (
     <label className={styles.quarterSelect}>
       Reporting quarter
       <span className={styles.selectWrap}>
-        {/* Remounts with the server's selection after each navigation. */}
-        <select key={selected} defaultValue={selected} onChange={(event) => showQuarter(event.target.value)}>
+        <select ref={syncSelected} defaultValue={selected} onChange={(event) => showQuarter(event.target.value)}>
           {quarters.map((quarter) => (
             <option key={quarter.value} value={quarter.value}>
               {quarter.label}

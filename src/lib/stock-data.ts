@@ -3,6 +3,7 @@ import { cache } from "react";
 import { companyName, investorName, stockName } from "./names";
 import { load, loadAll, PAGE_SIZE } from "./portfolio-data";
 import { identifiesStock, lastQuarterBefore, type Conversion, type CusipPeriod } from "./stock";
+import { directoryQuarters, summarizeStock, type StockRowSummary } from "./stock-ownership";
 import { readOnlySupabase } from "./supabase";
 import type { ComparisonSecurity } from "./portfolio-changes";
 import { cacheResearch } from "./research-cache";
@@ -342,4 +343,76 @@ export async function getStockOwnership(stock: Stock): Promise<StockOwnership> {
   // Sibling caches: Next bypasses nested unstable_cache reads during an outer cache fill.
   const [references, positions] = await Promise.all([getOwnershipReferences(), getStockOwnershipPositions(stock)]);
   return { ...references, ...positions };
+}
+
+type DirectoryStock = Pick<Stock, "securityId" | "cusips">;
+type OwnershipReferences = Pick<StockOwnership, "investors" | "reports">;
+
+// Fetch only long shares for the securities on this page and the four quarters on display.
+async function directoryPositions(cusips: string[], periods: string[]): Promise<StockPosition[]> {
+  const db = readOnlySupabase();
+  const rows = await loadInBatches(cusips, batch => loadAll<PositionRow>(
+    (from, to) => db.from("portfolio_positions").select(POSITION_COLUMNS)
+      .in("reported_cusip", batch).in("report_period", periods).eq("position_type", "long").eq("quantity_type", "SH")
+      .order("investor_id").order("report_period").order("reported_cusip").range(from, to),
+    "stock directory positions",
+  ));
+  return rows.map(toPosition);
+}
+
+type DirectoryConversion = {
+  security_id: string; from_cusip: string; effective_date: string; shares_per_share: string; description: string;
+};
+
+const getDirectorySummaries = cacheResearch("stock-directory-ownership", async (
+  stocks: DirectoryStock[], periods: string[], references: OwnershipReferences,
+): Promise<Record<string, StockRowSummary>> => {
+  const db = readOnlySupabase();
+  const previous = periods[periods.length - 2];
+  const selected = periods[periods.length - 1];
+  const ownCusips = new Set(stocks.flatMap(stock => stock.cusips.map(alias => alias.cusip)));
+  const [positions, conversions] = await Promise.all([
+    directoryPositions([...ownCusips], periods),
+    loadInBatches(stocks.map(stock => stock.securityId), batch => loadAll<DirectoryConversion>(
+      (from, to) => db.from("security_conversions").select("security_id, from_cusip, effective_date, shares_per_share::text, description")
+        .in("security_id", batch).gt("effective_date", previous).lte("effective_date", selected)
+        .order("security_id").order("effective_date").order("from_cusip").range(from, to),
+      "stock directory conversions",
+    )),
+  ]);
+  // Most splits use a CUSIP already on the page. Only a conversion from another security
+  // needs an additional read, and only its preceding quarter is relevant to this activity.
+  const extra = await directoryPositions(conversions.map(row => row.from_cusip).filter(cusip => !ownCusips.has(cusip)), [previous]);
+  const priorPositions = [...positions.filter(row => row.reportPeriod === previous), ...extra];
+  return Object.fromEntries(stocks.map(stock => {
+    const aliases = new Set(stock.cusips.map(alias => alias.cusip));
+    const matching = positions.filter(row => aliases.has(row.cusip));
+    const actions = conversions.filter(row => row.security_id === stock.securityId);
+    const fromCusips = new Set(actions.map(row => row.from_cusip));
+    const confirmed = (row: StockPosition) => identifiesStock(stock.cusips, row.cusip, row.reportPeriod);
+    return [stock.securityId, summarizeStock(stock, periods, {
+      ...references, positions: matching.filter(confirmed), unconfirmed: matching.filter(row => !confirmed(row)),
+      conversions: actions.map(row => ({
+        fromCusip: row.from_cusip, sharesPerShare: Number(row.shares_per_share),
+        effectiveDate: row.effective_date, description: row.description,
+      })),
+      convertedFrom: priorPositions.filter(row => fromCusips.has(row.cusip)),
+    })];
+  }));
+});
+
+export async function getStockDirectoryOwnership(stocks: Stock[], requested?: string) {
+  const { investors, reports } = await getOwnershipReferences();
+  const selected = requested ?? reports.reduce<string | undefined>((latest, row) =>
+    !latest || row.reportPeriod > latest ? row.reportPeriod : latest, undefined);
+  let summaries: Record<string, StockRowSummary> = {};
+  if (selected && stocks.length) {
+    const periods = directoryQuarters(selected);
+    const recent = reports.filter(row => periods.includes(row.reportPeriod));
+    if (recent.length) {
+      const identities = stocks.map(({ securityId, cusips }) => ({ securityId, cusips }));
+      summaries = await getDirectorySummaries(identities, periods, { investors, reports: recent });
+    }
+  }
+  return { selected, summaries };
 }

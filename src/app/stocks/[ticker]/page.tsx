@@ -10,12 +10,14 @@ import {
   quarterParts,
 } from "@/lib/portfolio";
 import {
-  EXCHANGE_NAMES, exactShareRatio, holdingSeries, identifiesStock, lastQuarterBefore, previousQuarter, quarterChange, receivedInQuarter, uncertainZero,
-  type Change, type QuarterHolding, type Received, type Unconfirmed,
+  EXCHANGE_NAMES, lastQuarterBefore, previousQuarter, quarterChange, uncertainZero,
+  type Change, type QuarterHolding, type Unconfirmed,
 } from "@/lib/stock";
+import { stockHoldingHistory } from "@/lib/stock-ownership";
 import { getStock, getStockOwnership, type StockPosition } from "@/lib/stock-data";
 import { describeChange, receivedNote, splitLabel } from "@/lib/change-description";
 import { STOCK_FILTERS, matchesStockFilter, stockOverview, type StockFilter } from "@/lib/stock-overview";
+import { LinkPending } from "@/components/link-pending";
 import { ResearchReturn } from "@/components/research-return";
 import { detailReturnTarget, researchHref, returnTarget } from "@/lib/research";
 
@@ -76,7 +78,8 @@ export default async function StockPage({ params, searchParams }: StockPageProps
   }
   const stock = await getStock(ticker);
   if (!stock) notFound();
-  const { investors, reports, positions, unconfirmed, conversions, convertedFrom } = await getStockOwnership(stock);
+  const ownership = await getStockOwnership(stock);
+  const { investors, reports, positions } = ownership;
 
   // Every quarter any tracked investor reported, oldest first.
   const quarters = [...new Set(reports.map((report) => report.reportPeriod))].sort();
@@ -88,47 +91,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
   const isLatest = selected === latest;
   const filter = STOCK_FILTERS.find((option) => option.value === requestedFilter)?.value ?? "all";
 
-  // Each investor's holding in every quarter: shares held long, separate from options.
-  const series = new Map(investors.map((investor) => {
-    const longShares = (position: StockPosition) =>
-      position.investorId === investor.id && position.positionType === "long" && position.quantityType === "SH";
-    const shares = new Map<string, { shares: number; valueUsd: number }>();
-    for (const position of positions.filter(longShares)) {
-      const total = shares.get(position.reportPeriod) ?? { shares: 0, valueUsd: 0 };
-      shares.set(position.reportPeriod, { shares: total.shares + position.shares, valueUsd: total.valueUsd + position.valueUsd });
-    }
-    const unclear = new Map<string, Unconfirmed>();
-    for (const position of unconfirmed.filter(longShares)) {
-      const total = unclear.get(position.reportPeriod)?.shares ?? 0;
-      unclear.set(position.reportPeriod, { cusip: position.cusip, shares: total + position.shares });
-    }
-    // Shares received in corporate actions, from the investor's holdings of the converted securities.
-    const received = new Map<string, Received>();
-    for (const quarter of quarters) {
-      const heldBefore = new Map<string, number>();
-      for (const position of convertedFrom.filter(longShares).filter((row) => row.reportPeriod === previousQuarter(quarter))) {
-        heldBefore.set(position.cusip, (heldBefore.get(position.cusip) ?? 0) + position.shares);
-      }
-      // The stock's own CUSIPs in the quarter before: converting those is a split.
-      const ownCusips = stock.cusips.filter((period) => identifiesStock(stock.cusips, period.cusip, previousQuarter(quarter))).map((period) => period.cusip);
-      const receivedThen = receivedInQuarter(conversions, heldBefore, quarter, ownCusips);
-      if (receivedThen) received.set(quarter, receivedThen);
-    }
-    const reported = new Map(reports.filter((report) => report.investorId === investor.id).map((report) => [report.reportPeriod, report]));
-    return [investor.id, holdingSeries(quarters, reported, shares, unclear, received)];
-  }));
-
-  // An investor's change in the quarter at this position, with other investors' exact share ratios for
-  // the same quarter, which confirm a reverse split.
-  const changeAt = (investorId: string, position: number) => {
-    const holdings = series.get(investorId) ?? [];
-    const confirmingRatios = investors.filter((other) => other.id !== investorId).flatMap((other) => {
-      const theirs = series.get(other.id) ?? [];
-      const ratio = position > 0 ? exactShareRatio(theirs[position - 1], theirs[position]) : null;
-      return ratio === null ? [] : [ratio];
-    });
-    return quarterChange(holdings[position], holdings[position - 1], confirmingRatios);
-  };
+  const { series, changeAt } = stockHoldingHistory(stock, quarters, ownership);
 
   const rows = investors.map((investor) => {
     const holdings = series.get(investor.id) ?? [];
@@ -346,6 +309,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
                 <Link key={option.value} href={filterHref(option.value)} scroll={false} className={styles.changeTile} aria-current={filter === option.value ? "true" : undefined}>
                   <span>{option.label}</span>
                   <strong>{countLabel(option.value)}</strong>
+                  <LinkPending />
                 </Link>
               ))}
             </nav>
@@ -353,6 +317,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
               {STOCK_FILTERS.filter((option) => !option.primary).map((option) => (
                 <Link key={option.value} href={filterHref(option.value)} scroll={false} className={styles.pageLink} aria-current={filter === option.value ? "true" : undefined}>
                   {option.label} <span>{countLabel(option.value)}</span>
+                  <LinkPending />
                 </Link>
               ))}
             </nav>
@@ -365,13 +330,13 @@ export default async function StockPage({ params, searchParams }: StockPageProps
             </p>
             <p className={styles.cardMeta} role="status">{filterLabel} · {visible.length} of {rows.length} tracked investors</p>
             {visible.length === 0 ? (
-              <p className={styles.emptyState}>
+              <p key={filter} className={`${styles.emptyState} ${styles.filterResult}`}>
                 {comparable === 0 && comparisonFilters.includes(filter)
                   ? `No reliable share-count comparisons are available for ${label}. Check the reporting gaps and unclear holdings above.`
                   : <>No tracked investors match &ldquo;{filterLabel}&rdquo; for {label}.</>}
               </p>
             ) : (
-              <div className={styles.tableScroll}>
+              <div key={filter} className={`${styles.tableScroll} ${styles.filterResult}`}>
                 <table className={`${styles.table} ${styles.holderTable}`} role="table">
                   <caption className={styles.visuallyHidden}>
                     {filterLabel}: tracked investors&apos; reported {stock.ticker} holdings, {label}

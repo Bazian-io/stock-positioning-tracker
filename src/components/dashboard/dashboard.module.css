@@ -485,7 +485,7 @@
 
 .xAxis {
   display: flex;
-  margin: 8px 0 0 52px;
+  margin: 11px 0 0 52px;
   padding: 0;
   list-style: none;
 }
@@ -502,7 +502,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+.xAxis li[data-selected]::before {
+  content: "";
+  position: absolute;
+  top: -7px;
+  left: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translateX(-50%);
+}
+
 .xAxis li[data-selected] {
+  position: relative;
   color: var(--text-primary);
   font-weight: 650;
 }
@@ -746,11 +759,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+.changeTile:active,
+.changeTile:has([data-link-pending]),
+.changeFilters .pageLink:has([data-link-pending]),
 .changeTile:hover,
 .changeTile[aria-current],
 .changeFilters .pageLink[aria-current] {
   border-color: var(--accent);
   background: var(--accent-wash);
+}
+
+.changeTile:has([data-link-pending]),
+.changeFilters .pageLink:has([data-link-pending]) {
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 
 .changeFilters {
@@ -930,6 +951,41 @@
   margin-bottom: 8px;
 }
 
+/* Keep the native details/summary interaction, including keyboard activation. */
+:is(.disclosure, .sourceDetails) > summary {
+  list-style: none;
+}
+:is(.disclosure, .sourceDetails) > summary::-webkit-details-marker { display: none; }
+:is(.disclosure, .sourceDetails) > summary::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline: 2px 9px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  vertical-align: .15em;
+  transform: rotate(-45deg);
+}
+:is(.disclosure, .sourceDetails)[open] > summary::before { transform: rotate(45deg); }
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.disclosure, .sourceDetails) > summary::before {
+    transition: transform 200ms var(--motion-ease);
+  }
+
+  @supports selector(details::details-content) {
+    :is(.disclosure, .sourceDetails)::details-content {
+      display: grid;
+      grid-template-rows: 0fr;
+      overflow: clip;
+      transition: grid-template-rows 200ms var(--motion-ease), content-visibility 200ms allow-discrete;
+    }
+    :is(.disclosure, .sourceDetails)[open]::details-content { grid-template-rows: 1fr; }
+    :is(.disclosure, .sourceDetails) > :not(summary) { min-height: 0; }
+  }
+}
+
 .rowDetails {
   margin-top: 4px;
   font-size: 12px;
@@ -1049,7 +1105,14 @@
   border-color: var(--accent);
 }
 
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
+  .xAxis li[data-selected]::before { animation: fade-in 180ms ease-out; }
+  .filterResult { animation: fade-in 150ms ease-out; }
   .button, .pageLink, .changeTile {
     transition: background-color 150ms ease, border-color 150ms ease;
   }

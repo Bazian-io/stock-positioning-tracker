@@ -22,6 +22,7 @@ export function ValueSparkline({ values }: SparklineProps) {
   return (
     <svg
       className={styles.sparkline}
+      data-investor-trend=""
       viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
       width={WIDTH}
       height={HEIGHT}
@@ -29,7 +30,7 @@ export function ValueSparkline({ values }: SparklineProps) {
       aria-label={`Reported value by quarter: ${quarterLabel(first.reportPeriod)} ${formatUsdCompact(first.valueUsd)}, `
         + `${quarterLabel(last.reportPeriod)} ${formatUsdCompact(last.valueUsd)}`}
     >
-      <polyline className={styles.sparklineLine} points={values.map((quarter, index) => `${x(index)},${y(quarter.valueUsd)}`).join(" ")} />
+      <polyline pathLength="1" className={styles.sparklineLine} points={values.map((quarter, index) => `${x(index)},${y(quarter.valueUsd)}`).join(" ")} />
       <circle className={styles.sparklineLatest} cx={x(values.length - 1)} cy={y(last.valueUsd)} r={3} />
       {values.map((quarter, index) => (
         <rect key={quarter.reportPeriod} className={styles.sparklineHit} x={x(index) - step / 2} y={0} width={step} height={HEIGHT}>
