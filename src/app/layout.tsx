@@ -1,10 +1,14 @@
 import type { Metadata } from "next";
+import { Inter, Source_Serif_4 } from "next/font/google";
 import { Link } from "@/components/link";
 import { Suspense, type ReactNode } from "react";
 import { QuarterHomeLink, SiteNav, SiteNavFallback } from "@/components/site-nav";
 import { VersionSummary } from "@/components/version-summary";
 import { SITE_URL } from "@/lib/site";
 import "./globals.css";
+
+const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "swap" });
+const sourceSerif = Source_Serif_4({ subsets: ["latin"], variable: "--font-source-serif", display: "swap" });
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL), // Canonical links on each page are relative to this address.
@@ -23,7 +27,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     Stock Positioning Tracker
   </>;
   return (
-    <html lang="en">
+    <html lang="en" className={`${inter.variable} ${sourceSerif.variable}`}>
       <body>
         <header className="site-header">
           <div className="site-header-inner">
