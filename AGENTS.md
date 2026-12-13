@@ -17,6 +17,9 @@ This is an existing project with real data in production. The block above is man
 
 - Before modifying code, read [README.md](README.md), then [collectors/README.md](collectors/README.md)
   and [supabase/README.md](supabase/README.md) as relevant, and the code you will touch.
+- For financial calculations or AI-assisted search, start with the
+  [calculation and search architecture](docs/data-flow-and-analytics-findings.md). It maps each
+  rule to its source, follows a question to a verified dashboard link and points to offline tests.
 - Extend existing modules; do not rebuild functionality that exists. For example, the
   short-interest tables and views already exist, and the 13F collector already handles
   amendments and multiple CIKs.
@@ -26,8 +29,8 @@ This is an existing project with real data in production. The block above is man
 
 - `.env.local` holds real secrets. Never print, log, copy or commit its values, or paste them into
   commands or tool output. Check variable names only.
-- The web app uses only `SUPABASE_PUBLISHABLE_KEY`, on the server. `SUPABASE_SECRET_KEY` is for
-  collectors only. Never give any key a `NEXT_PUBLIC_` prefix.
+- The web app reads Supabase with `SUPABASE_PUBLISHABLE_KEY` on the server. `SUPABASE_SECRET_KEY` is for
+  collectors only. Optional question search uses `OPENAI_API_KEY` on the server. Never give any key a `NEXT_PUBLIC_` prefix.
 
 ### Financial data and the database
 

@@ -17,9 +17,14 @@ historical positions to show how institutions and the wider market are positione
 
 ```mermaid
 flowchart LR
-    SEC[SEC EDGAR] -->|13F filings| C[Collectors<br/>Node.js scripts]
-    C -->|secret key, writes| DB[(Supabase<br/>PostgreSQL)]
-    DB -->|publishable key, read-only| W[Next.js web app<br/>hosted on Vercel]
+    SEC[SEC EDGAR] -->|13F filings| C[Local collectors]
+    C -->|Validated imports| DB[(Supabase PostgreSQL)]
+    DB -->|Read-only SQL views and functions| A[Next.js financial calculations]
+    A -->|Rows, counts and chart values| D[Research dashboards]
+    Q[Ask AI in Next.js] -->|Question text| M[OpenAI]
+    M -->|Stock, quarter and filter| R[Next.js search resolver]
+    DB -->|Verified stocks and reporting periods| R
+    R -->|Dashboard link| D
 ```
 
 | Part | Technology | Location |
@@ -32,6 +37,13 @@ flowchart LR
 The database is the single source of truth. Collectors are the only writers and use a server-side
 secret key. The web app uses the read-only publishable key, and only on the server, so no database
 key reaches the browser. Public readers see only fully validated filings.
+
+Supabase applies amendments and combines filing rows into positions. The Next.js server uses
+those positions to calculate ownership changes, portfolio weights and comparisons. Optional AI
+search helps visitors find a dashboard. The dashboard uses the same calculations whether a
+visitor arrived through an AI question, an ordinary search or a direct link.
+
+See the [calculation and search architecture](docs/data-flow-and-analytics-findings.md) for the request flows, source files and offline tests.
 
 ## What works today
 

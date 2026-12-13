@@ -1,8 +1,35 @@
-# Data flow and analytical-layer findings
+# Financial calculations and AI-assisted search
 
-Date: 26 November 2026.
+The app has two paths to the same research dashboard. A direct visit loads validated holdings and computes the dashboard on the Next.js server. A natural-language question first resolves a stock, quarter and filter, then gives the visitor a link to that dashboard.
 
-This note describes the current implementation and a proposed improvement to import verification. The fingerprint verification described below is **not implemented**. No database data or application behavior was changed for this review.
+## Where financial calculations run
+
+| Responsibility | Implementation |
+| --- | --- |
+| Select the applicable filings and amendments, normalize values to dollars, combine holdings into positions, and total each quarter | PostgreSQL research views and read-only functions. See the [database guide](../supabase/README.md) and [positions view](../supabase/migrations/20261029000000_portfolio_positions.sql). |
+| Load data for a page | Server-side loaders use the publishable Supabase client. The shared helpers handle errors (`load`), page through long results (`loadAll`), and batch identifier lookups (`loadInBatches`). See [supabase.ts](../src/lib/supabase.ts). |
+| Calculate portfolio weight | `portfolioShare` divides a holding’s value by the full reported portfolio value. Holdings, directories, stock dashboards and comparisons use this formula. For comparisons, `portfolioWeight` first checks reporting coverage and returns `null` for an unknown weight. See [portfolio.ts](../src/lib/portfolio.ts) and [portfolio-changes.ts](../src/lib/portfolio-changes.ts). |
+| Interpret share changes | Shared rules check consecutive reports, identifier validity, confidential omissions, splits and conversions. Investor comparisons reuse the grouping and weight rules to calculate overlap and weight gaps. See [stock.ts](../src/lib/stock.ts), [portfolio-changes.ts](../src/lib/portfolio-changes.ts) and [investor-comparison.ts](../src/lib/investor-comparison.ts). |
+| Prepare stock dashboards | `getStockDashboard` loads ownership inputs. `stockDashboard` builds holder rows, counts and chart history. The page formats these values and handles navigation. See [stock-data.ts](../src/lib/stock-data.ts), [stock-ownership.ts](../src/lib/stock-ownership.ts) and the [stock page](../src/app/stocks/%5Bticker%5D/page.tsx). |
+
+**Example.** A visitor selects *Increased* on a stock page. The backend counts changes across all tracked investors before filtering the visible rows. If comparable reports show zero increases, it returns `0`. If no share changes can be compared, it returns `null` for the activity count and the page displays a dash. The chart and its table use the same quarterly history. [Stock filter definitions](../src/lib/stock-overview.ts)
+
+**When calculations run.** The stock detail loader can reuse cached ownership inputs and builds the selected dashboard on request. Investor changes and two-investor comparisons can reuse completed, cached calculations. After an import or correction, the cache invalidation procedure makes fresh data available. [Comparison loaders](../src/lib/portfolio-changes-data.ts) · [Research cache guide](research-cache.md)
+
+**Homepage highlights.** The server compares up to three eligible active managers at a time using the dashboard’s change rules. For each manager it scans the changes once and retains the eligible position with the largest absolute shift in portfolio weight. Only those winners proceed to the final top-six ranking. A successful comparison still counts towards coverage when it yields no highlight. [Highlights loader](../src/lib/research-highlights-data.ts) · [Ranking functions](../src/lib/research.ts)
+
+## How an AI question reaches the dashboard
+
+1. **Choose the search path.** Ordinary ticker and investor lookups use the existing search. With a server-side `OPENAI_API_KEY`, a recognized question or an explicit *Ask AI* submission invokes the question action. A stock page can supply its ticker and selected quarter. [Search form](../src/components/research-search.tsx) · [Question UI](../src/components/stock-question-search.tsx)
+2. **Interpret the question.** The server sends the visitor’s text and classification instructions to OpenAI’s `gpt-6-luna`. The response schema has four fields: question kind, stock, quarter and filter. Filing rows, dashboard context and Supabase credentials stay in the app. The action handles motive and unsupported questions with fixed explanations. [Model request and schema](../src/lib/stock-question-model.ts) · [Server actions](../src/app/search/question-actions.ts)
+3. **Resolve and clarify.** The app validates the fields, looks up the stock and checks available reporting quarters. Omitted values can inherit page context. Without a selected quarter, the resolver uses the latest reported quarter and labels it. Missing stocks, multiple matches, ambiguous changes and unavailable quarters prompt a follow-up. Follow-up choices go directly to the resolver. [Resolver](../src/lib/stock-question.ts)
+4. **Open the result.** For “Who increased their Apple holdings in Q2 2026?”, resolving Apple to AAPL and confirming the quarter produces `/stocks/AAPL?quarter=2026-06-30&filter=increased#holders`. The visitor opens the link to see the figures calculated from Supabase. For “Who bought more Apple?”, the resolver first asks whether the visitor means an increase to an existing position or a newly opened position.
+
+The model request uses a timeout and a per-minute call limit per warm server instance. If the key is absent, the app offers ordinary search. If a model request fails, the visitor can still search by ticker or name. [Local setup](../README.md#optional-ai-assisted-search)
+
+## Verifying changes offline
+
+Run `npm run test:web`. The [portfolio change tests](../src/lib/portfolio-changes.test.mts) cover financial rules. The [question tests](../src/lib/stock-question.test.mts) cover verified links and clarification. The [loader and cache tests](../src/lib/research-cache.test.mts) exercise dashboard counts, highlights, and the question action with an offline OpenAI response and database fixtures.
 
 ## How data is collected
 
@@ -43,59 +70,3 @@ This requires a tested, consistent representation of all fields currently verifi
 Existing database validation and the small portfolio-summary checks should remain. A cryptographic fingerprint provides strong evidence of equality, rather than a mathematical guarantee that different inputs can never share a hash.
 
 Implementing this would require collector changes, offline correctness tests and a new database function/migration. Applying that migration requires separate approval under the project rules. It would address collector verification egress; website reads are a separate concern.
-
-## Financial calculations already implemented
-
-| Calculation | Current behavior |
-| --- | --- |
-| Portfolio weight | Holding value divided by the full reported portfolio value. A $5 million holding in a $100 million portfolio has a 5% weight. |
-| Quarterly changes | Compare reported positions across consecutive quarters and classify openings, increases, reductions, closures and unchanged positions where the evidence permits. |
-| Corporate actions | Use recorded conversion ratios and shared split-detection rules to distinguish corporate actions from ordinary share changes. |
-| Investor comparison | Identify shared holdings, holdings reported by only one investor, portfolio weights and differences in those weights. |
-| Coverage and uncertainty | Distinguish missing reports, uncertain identifiers and confidential omissions from confirmed absence of a holding. |
-| Research highlights | Reuse portfolio-change calculations to select notable changes from eligible active managers. |
-
-These calculations describe reported positioning, not investment returns or proof of individual trades.
-
-## Is there a central analytical layer?
-
-There is shared analytical code, but no separate central analytics service or general pipeline that prepares all research results after an import. Responsibilities are split between database SQL and server-side TypeScript.
-
-### Supabase SQL
-
-The research views select the applicable originals and amendments, normalize reported values into dollars, combine source holdings into positions, and provide quarterly portfolio summaries. These are ordinary views, not separately stored copies of the holdings.
-
-The comparison and directory RPC functions provide compact inputs and summaries. They do not replace the TypeScript financial rules or store precomputed research results.
-
-Sources: [database documentation](../supabase/README.md), [portfolio positions view](../supabase/migrations/20261029000000_portfolio_positions.sql), [comparison RPC](../supabase/migrations/20261110000000_comparison_positions.sql), [directory RPC](../supabase/migrations/20261111000000_directory_portfolio_summaries.sql). Repository definitions alone do not establish which migrations are deployed.
-
-### Shared TypeScript modules
-
-- [stock.ts](../src/lib/stock.ts): identity validity, holding histories, quarterly changes, splits and conversions.
-- [portfolio-changes.ts](../src/lib/portfolio-changes.ts): grouping positions, portfolio weights and quarter-to-quarter comparisons, reusing the stock rules.
-- [investor-comparison.ts](../src/lib/investor-comparison.ts): same-quarter comparisons, reusing shared grouping, holding-state and weight calculations.
-- [stock-overview.ts](../src/lib/stock-overview.ts): counts and filters for stock ownership summaries.
-- [research-highlights-data.ts](../src/lib/research-highlights-data.ts): loads eligible managers and reuses portfolio-change calculations for homepage highlights.
-
-Data loaders such as [portfolio-changes-data.ts](../src/lib/portfolio-changes-data.ts) and [stock-data.ts](../src/lib/stock-data.ts) fetch database inputs and invoke or supply these shared calculations. [research-cache.ts](../src/lib/research-cache.ts) wraps selected loaders and calculations so eligible results can be reused.
-
-## Current request flow and architectural gap
-
-On a cache miss, the broad flow is:
-
-```mermaid
-flowchart LR
-    A[Validated filings in Supabase] --> B[SQL views and RPCs]
-    B --> C[Next.js loads inputs]
-    C --> D[Shared analytical functions]
-    D --> E[Cache eligible results]
-    E --> F[Render page]
-```
-
-An eligible cache hit can reuse the cached result without repeating that loader's database reads. Some operations remain uncached, and some page-level calculations still run after loading cached inputs.
-
-During local development, the Next.js server runs on the developer's computer and uses the configured hosted Supabase API. In production it runs on Vercel. Both can generate Supabase egress when they retrieve data. The application uses the publishable key on the server; local collector scripts use the secret key for imports.
-
-The main architectural gap is that much of the research is prepared when a page requests it and the cache misses, even when the underlying filings have not changed. The existing shared financial rules can be retained while improving reuse, bounding queries, and considering preparation of stable results after validated imports.
-
-Keeping validated source history and repeatedly transferring that history are separate decisions. Deleting the source data is not required to improve this flow.
