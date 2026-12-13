@@ -1,7 +1,8 @@
 import "server-only";
-import { getInvestorSummaries, load, type InvestorSummary } from "./portfolio-data";
+import { getInvestorSummaries, type InvestorSummary } from "./portfolio-data";
 import { getStockLinks, type StockLink } from "./stock-data";
-import { readOnlySupabase } from "./supabase";
+import { load, readOnlySupabase } from "./supabase";
+import { portfolioShare } from "./portfolio";
 import { cacheResearch } from "./research-cache";
 
 type DirectoryPosition = { cusip: string | null; issuer: string; valueUsd: number; portfolioShare: number };
@@ -44,7 +45,7 @@ export const getInvestorDirectory = cacheResearch("investor-directory", async (q
         throw new Error("Invalid directory portfolio summary");
       }
       row.positions = { total, largest: total === 0 ? null : {
-        cusip, issuer: issuer!, valueUsd, portfolioShare: row.valueUsd! > 0 ? valueUsd / row.valueUsd! : 0,
+        cusip, issuer: issuer!, valueUsd, portfolioShare: portfolioShare(valueUsd, row.valueUsd!),
       } };
       byInvestor.delete(id);
     }

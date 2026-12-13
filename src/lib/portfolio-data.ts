@@ -1,8 +1,8 @@
 import "server-only";
 import { cache } from "react";
 import { investorName } from "./names";
-import { POSITION_SORTS, secFilingUrl, type Position, type PositionSort } from "./portfolio";
-import { readOnlySupabase } from "./supabase";
+import { POSITION_SORTS, portfolioShare, secFilingUrl, type Position, type PositionSort } from "./portfolio";
+import { load, loadAll, readOnlySupabase } from "./supabase";
 import { cacheResearch } from "./research-cache";
 
 export type Segment = "asset_manager" | "active_manager" | "quantitative";
@@ -46,25 +46,6 @@ export type QuarterFiling = {
   secUrl: string;
 };
 
-export const PAGE_SIZE = 1000; // Supabase's default maximum rows per response.
-
-// supabase-js reports failures in the result instead of throwing.
-export async function load<T>(request: PromiseLike<{ data: T | null; error: { message: string } | null }>, what: string) {
-  const { data, error } = await request;
-  if (error) throw new Error(`Could not load ${what}: ${error.message}`);
-  return data as T;
-}
-
-// Every page of a query whose results can exceed one response.
-export async function loadAll<T>(page: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>, what: string) {
-  const rows: T[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const data = await load<T[]>(page(from, from + PAGE_SIZE - 1), what);
-    rows.push(...data);
-    if (data.length < PAGE_SIZE) return rows;
-  }
-}
-
 // Loaded once per request, for both the page and its metadata, and kept in the research cache
 // between requests. An unknown slug is not cached, so an investor appears as soon as it is added.
 export const getInvestorBySlug = cache(cacheResearch("investor", async (slug: string): Promise<Investor | null> => {
@@ -88,19 +69,11 @@ export const getInvestorSummaries = cacheResearch("investor-summaries", async ()
   const db = readOnlySupabase();
   const investors = (await load<InvestorRow[]>(db.from("investors").select(INVESTOR_COLUMNS), "investors"))
     .map(toInvestor).sort((a, b) => a.name.localeCompare(b.name));
-  const quarters: { investor_id: string; report_period: string; value_usd: string }[] = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const page = await load<typeof quarters>(
-      db.from("quarterly_portfolios")
-        .select("investor_id, report_period, value_usd::text")
-        .order("investor_id")
-        .order("report_period")
-        .range(from, from + PAGE_SIZE - 1),
-      "quarterly portfolios",
-    );
-    quarters.push(...page);
-    if (page.length < PAGE_SIZE) break;
-  }
+  const quarters = await loadAll<{ investor_id: string; report_period: string; value_usd: string }>(
+    (from, to) => db.from("quarterly_portfolios").select("investor_id, report_period, value_usd::text")
+      .order("investor_id").order("report_period").range(from, to),
+    "quarterly portfolios",
+  );
   return investors.map((investor) => {
     const reported = quarters.filter((quarter) => quarter.investor_id === investor.id); // Oldest first.
     const latest = reported.at(-1);
@@ -226,7 +199,7 @@ export async function getPositions(
     positionType: row.position_type,
     valueUsd: Number(row.value_usd),
     rowCount: Number(row.holding_row_count),
-    portfolioShare: quarterValueUsd > 0 ? Number(row.value_usd) / quarterValueUsd : 0,
+    portfolioShare: portfolioShare(Number(row.value_usd), quarterValueUsd),
   });
   const positions = ((page.data ?? []) as PositionRow[]).map(toPosition);
   const largest = top ? ((top.data ?? []) as PositionRow[]).map(toPosition)[0] : positions[0];

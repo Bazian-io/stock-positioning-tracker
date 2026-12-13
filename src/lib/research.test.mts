@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { detailReturnTarget, matchingInvestors, notableChanges, reportingQuarter, researchHref, resultPage, returnTarget, searchQuery } from "./research.ts";
+import { detailReturnTarget, managerHighlight, matchingInvestors, rankHighlights, reportingQuarter, researchHref, resultPage, returnTarget, searchQuery } from "./research.ts";
 import type { PortfolioChange } from "./portfolio-changes.ts";
 import { quarterChange, type QuarterHolding } from "./stock.ts";
 
@@ -72,13 +72,15 @@ function position(id: string, weights: [number | null, number | null], extra: Pa
   const current = holding(quarter, 150);
   return { id, name: id, ticker: "AAPL", cusips: ["037833100"], previous, current, previousWeight: weights[0], currentWeight: weights[1], category: "increased", change: quarterChange(current, previous), ...extra };
 }
-const manager = (id: string, changes: PortfolioChange[]) => ({ investor: { id, name: id, slug: id }, changes });
+const investor = (id: string) => ({ id, name: id, slug: id });
+const manager = (id: string, changes: PortfolioChange[]) => ({ investor: investor(id), changes });
 
 test("highlights select one change per manager and rank weight shifts across differently sized portfolios", () => {
   const input = [manager("first", [position("large-position-small-shift", [0.5, 0.51]), position("larger-shift", [0.02, 0.12])]),
     manager("second", [position("biggest-shift", [0.01, 0.31])]), manager("third", [position("third", [0.03, 0.01])])];
   const before = structuredClone(input);
-  const highlights = notableChanges(input, 2);
+  const winners = input.map(({ investor, changes }) => managerHighlight(investor, changes)).filter(item => item !== null);
+  const highlights = rankHighlights(winners, 2);
   assert.deepEqual(highlights.map((highlight) => highlight.position.id), ["biggest-shift", "larger-shift"]);
   assert.deepEqual(input, before);
 });
@@ -91,15 +93,22 @@ test("corporate actions, uncertainty, missing weights and unchanged positions ca
     position("unchanged", [0.6, 0], { category: "unchanged" }), position("same-weight", [0.6, 0.6]),
     position("ordinary", [0.01, 0.04]),
   ];
-  assert.deepEqual(notableChanges([manager("one", candidates)]).map((item) => item.position.id), ["ordinary"]);
-  assert.deepEqual(notableChanges([]), []);
+  assert.equal(managerHighlight(investor("one"), candidates)?.position.id, "ordinary");
+  assert.equal(managerHighlight(investor("one"), []), null);
 });
 
 test("an exit can be highlighted with an actual reported zero and a full prior portfolio weight", () => {
   const previous = holding("2026-03-31", 100);
   const current = holding(quarter, 0);
   const exit = position("exit", [0.2, 0], { previous, current, category: "closed", change: quarterChange(current, previous) });
-  assert.equal(notableChanges([manager("one", [exit])])[0]?.position.change.kind, "closed");
+  assert.equal(managerHighlight(investor("one"), [exit])?.position.change.kind, "closed");
   assert.equal(exit.current.state, "not-held");
   assert.equal(exit.current.shares, 0);
+});
+
+test("equal shifts use the security ID within a manager and the manager slug across the top six", () => {
+  const changes = [position("z", [0.25, 0]), position("a", [0, 0.25])];
+  const winners = [..."gfedcba"].map(id => managerHighlight(investor(id), changes)!);
+  assert.deepEqual(rankHighlights(winners).map(item => [item.investor.slug, item.position.id]),
+    [..."abcdef"].map(slug => [slug, "a"]));
 });

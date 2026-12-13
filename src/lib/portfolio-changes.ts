@@ -1,4 +1,4 @@
-import type { Position } from "./portfolio.ts";
+import { portfolioShare, type Position } from "./portfolio.ts";
 import { pageSlice } from "./pagination.ts";
 import {
   exactShareRatio, holdingSeries, identifiesStock, previousQuarter, quarterChange, receivedInQuarter,
@@ -83,7 +83,7 @@ export function groupPositions(positions: ComparisonPosition[], securities: Comp
 export function portfolioWeight(holding: QuarterHolding, quarter: ComparisonQuarter | undefined): number | null {
   if (!quarter || holding.state === "no-report" || holding.state === "unclear"
     || (holding.state === "not-held" && holding.confidentialOmissions)) return null;
-  return quarter.valueUsd > 0 ? holding.valueUsd / quarter.valueUsd : 0;
+  return portfolioShare(holding.valueUsd, quarter.valueUsd);
 }
 
 // Uses the same per-stock rules as stock pages, joining aliases only within their verified dates.

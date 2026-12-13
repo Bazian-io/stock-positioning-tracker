@@ -10,13 +10,12 @@ import {
   quarterParts,
 } from "@/lib/portfolio";
 import {
-  EXCHANGE_NAMES, lastQuarterBefore, previousQuarter, quarterChange, uncertainZero,
+  EXCHANGE_NAMES, lastQuarterBefore, previousQuarter, uncertainZero,
   type Change, type QuarterHolding, type Unconfirmed,
 } from "@/lib/stock";
-import { stockHoldingHistory } from "@/lib/stock-ownership";
-import { getStock, getStockOwnership, type StockPosition } from "@/lib/stock-data";
+import { getStock, getStockDashboard, type StockPosition } from "@/lib/stock-data";
 import { describeChange, receivedNote, splitLabel } from "@/lib/change-description";
-import { STOCK_FILTERS, matchesStockFilter, stockOverview, type StockFilter } from "@/lib/stock-overview";
+import { STOCK_FILTERS, type StockFilter } from "@/lib/stock-overview";
 import { LinkPending } from "@/components/link-pending";
 import { ResearchReturn } from "@/components/research-return";
 import { detailReturnTarget, researchHref, returnTarget } from "@/lib/research";
@@ -78,64 +77,24 @@ export default async function StockPage({ params, searchParams }: StockPageProps
   }
   const stock = await getStock(ticker);
   if (!stock) notFound();
-  const ownership = await getStockOwnership(stock);
-  const { investors, reports, positions } = ownership;
-
-  // Every quarter any tracked investor reported, oldest first.
-  const quarters = [...new Set(reports.map((report) => report.reportPeriod))].sort();
-  const latest = quarters.at(-1);
-  const selected = requestedQuarter === undefined ? latest : quarters.find((quarter) => quarter === requestedQuarter);
-  if (!latest || !selected) notFound();
-  const index = quarters.indexOf(selected);
+  const filter = STOCK_FILTERS.find((option) => option.value === requestedFilter)?.value ?? "all";
+  const dashboard = await getStockDashboard(stock, { filter, quarter: requestedQuarter, investor: requestedInvestor });
+  if (!dashboard) notFound();
+  const {
+    quarters, latest, selected, counts, comparable, previousReports, currentReports,
+    visibleCount, visibleHolders, notHeldEither, notHeld, unclear, noReport, charted, chartInvestor, chartSeries,
+  } = dashboard;
   const label = quarterLabel(selected);
   const isLatest = selected === latest;
-  const filter = STOCK_FILTERS.find((option) => option.value === requestedFilter)?.value ?? "all";
+  const countLabel = (count: number | null) => count === null ? "—" : formatNumber(count);
 
-  const { series, changeAt } = stockHoldingHistory(stock, quarters, ownership);
-
-  const rows = investors.map((investor) => {
-    const holdings = series.get(investor.id) ?? [];
-    const current = holdings[index];
-    const portfolio = reports.find((report) => report.investorId === investor.id && report.reportPeriod === selected);
-    return {
-      investor,
-      current,
-      previous: holdings[index - 1],
-      change: changeAt(investor.id, index),
-      portfolioShare: portfolio && portfolio.valueUsd > 0 ? current.valueUsd / portfolio.valueUsd : 0,
-      options: positions.filter((position) => position.investorId === investor.id && position.reportPeriod === selected && position.positionType !== "long"),
-    };
-  });
-  const counts = stockOverview(rows);
-  const comparable = rows.filter((row) => row.change.kind !== "not-comparable").length;
-  const comparisonFilters: StockFilter[] = ["increased", "decreased", "opened", "closed", "unchanged", "corporate-action"];
-  const countLabel = (selection: StockFilter) => comparable === 0 && comparisonFilters.includes(selection) ? "—" : formatNumber(counts[selection]);
-  const visible = rows.filter((row) => matchesStockFilter(row, filter));
-  const holders = rows.filter((row) => row.current.state === "held").sort((a, b) => b.current.valueUsd - a.current.valueUsd);
-  const visibleHolders = visible.filter((row) => row.current.state === "held").sort((a, b) => b.current.valueUsd - a.current.valueUsd);
-  // Investors that held none in either quarter are listed by name in one line; those that closed a
-  // position, or whose zero is uncertain, keep a row.
-  const notHeldEither = filter === "all" ? visible.filter((row) => row.change.kind === "not-held" && !uncertainZero(row.current) && row.options.length === 0) : [];
-  const notHeld = visible.filter((row) => row.current.state === "not-held" && !uncertainZero(row.current) && !notHeldEither.includes(row));
-  const unclear = visible.filter((row) => row.current.state === "unclear" || uncertainZero(row.current));
-  const noReport = visible.filter((row) => row.current.state === "no-report");
-  const previousReports = reports.filter((report) => report.reportPeriod === previousQuarter(selected)).length;
-
-  // The investor shown in the chart: chosen in the URL, otherwise the holder with the most reported quarters
-  // (the larger holder on a tie), so the chart shows the longest history.
-  const charted = investors.filter((investor) => series.get(investor.id)?.some((holding) => holding.state === "held"));
-  const reportedQuarters = (investorId: string) => series.get(investorId)?.filter((holding) => holding.state !== "no-report").length ?? 0;
-  const candidates = holders.length > 0 ? holders.map((row) => row.investor) : charted;
-  const longestHistory = [...candidates].sort((a, b) => reportedQuarters(b.id) - reportedQuarters(a.id))[0];
-  const chartInvestor = charted.find((investor) => investor.slug === requestedInvestor) ?? longestHistory;
-  const chartSeries = chartInvestor ? series.get(chartInvestor.id) ?? [] : [];
-  const ticks = axisTicks(Math.max(0, ...chartSeries.map((holding) => holding.shares)));
+  const ticks = axisTicks(Math.max(0, ...chartSeries.map(({ holding }) => holding.shares)));
   const scaleMax = ticks.at(-1) || 1;
-  const chartQuarters: ChartQuarter[] = chartSeries.map((holding, position) => {
+  const chartQuarters: ChartQuarter[] = chartSeries.map(({ holding, change }) => {
     const quarter = quarterLabel(holding.reportPeriod);
     const held = holding.state === "held";
     const reportedZero = holding.state === "not-held" && !uncertainZero(holding);
-    const { splitRatio } = chartInvestor ? changeAt(chartInvestor.id, position) : quarterChange(holding, chartSeries[position - 1]);
+    const { splitRatio } = change;
     const descriptions: Record<QuarterHolding["state"], string> = {
       held: `${formatNumber(holding.shares)} shares reported`,
       "not-held": uncertainZero(holding) ? "holding uncertain due to confidential omissions" : "reported, not held",
@@ -187,7 +146,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
   ]);
   const kind = stock.shareClass ?? stock.securityType.replace(/_/g, " ").replace(/^./, (letter) => letter.toUpperCase());
 
-  const holderRow = (row: (typeof rows)[number]) => {
+  const holderRow = (row: (typeof visibleHolders)[number]) => {
     const change = describeChange(row.change);
     const confidentialComparison = uncertainZero(row.current) || (row.previous && uncertainZero(row.previous));
     const note = row.current.unconfirmed
@@ -300,7 +259,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
                   Only the investors tracked here are included, not total institutional ownership.
                 </p>
                 <p className={styles.cardSubtitle}>
-                  Share changes can be compared for {comparable} of {rows.length} tracked investors.
+                  Share changes can be compared for {comparable} of {counts.all} tracked investors.
                 </p>
               </div>
             </div>
@@ -308,7 +267,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
               {STOCK_FILTERS.filter((option) => option.primary).map((option) => (
                 <Link key={option.value} href={filterHref(option.value)} scroll={false} className={styles.changeTile} aria-current={filter === option.value ? "true" : undefined}>
                   <span>{option.label}</span>
-                  <strong>{countLabel(option.value)}</strong>
+                  <strong>{countLabel(counts[option.value])}</strong>
                   <LinkPending />
                 </Link>
               ))}
@@ -316,22 +275,22 @@ export default async function StockPage({ params, searchParams }: StockPageProps
             <nav className={styles.changeFilters} aria-label="Investor group filters">
               {STOCK_FILTERS.filter((option) => !option.primary).map((option) => (
                 <Link key={option.value} href={filterHref(option.value)} scroll={false} className={styles.pageLink} aria-current={filter === option.value ? "true" : undefined}>
-                  {option.label} <span>{countLabel(option.value)}</span>
+                  {option.label} <span>{countLabel(counts[option.value])}</span>
                   <LinkPending />
                 </Link>
               ))}
             </nav>
             <ul className={styles.holderCounts} aria-label="Investor reporting coverage">
-              <li><strong>{rows.length - counts["no-report"]}/{rows.length}</strong> reported for {label}</li>
-              <li><strong>{previousReports}/{rows.length}</strong> reported for {quarterLabel(previousQuarter(selected))}</li>
+              <li><strong>{currentReports}/{counts.all}</strong> reported for {label}</li>
+              <li><strong>{previousReports}/{counts.all}</strong> reported for {quarterLabel(previousQuarter(selected))}</li>
             </ul>
             <p className={styles.note}>
               Reported share changes are not proof of trades. Corporate actions and uncertain comparisons have their own groups.
             </p>
-            <p className={styles.cardMeta} role="status">{filterLabel} · {visible.length} of {rows.length} tracked investors</p>
-            {visible.length === 0 ? (
+            <p className={styles.cardMeta} role="status">{filterLabel} · {visibleCount} of {counts.all} tracked investors</p>
+            {visibleCount === 0 ? (
               <p key={filter} className={`${styles.emptyState} ${styles.filterResult}`}>
-                {comparable === 0 && comparisonFilters.includes(filter)
+                {counts[filter] === null
                   ? `No reliable share-count comparisons are available for ${label}. Check the reporting gaps and unclear holdings above.`
                   : <>No tracked investors match &ldquo;{filterLabel}&rdquo; for {label}.</>}
               </p>
@@ -453,7 +412,7 @@ export default async function StockPage({ params, searchParams }: StockPageProps
                         </tr>
                       </thead>
                       <tbody>
-                        {chartSeries.map((holding, position) => ({ holding, change: changeAt(chartInvestor.id, position) }))
+                        {chartSeries
                           .toReversed()
                           .map(({ holding, change }) => {
                             const described = describeChange(change);

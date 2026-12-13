@@ -2,10 +2,9 @@ import "server-only";
 import { getInvestorSummaries } from "./portfolio-data";
 import { getPortfolioChanges } from "./portfolio-changes-data";
 import type { ComparisonQuarter } from "./portfolio-changes";
-import { notableChanges, type ManagerChanges } from "./research";
+import { managerHighlight, rankHighlights, type ResearchHighlight } from "./research";
 import { previousQuarter } from "./stock";
-import { loadAll } from "./stock-data";
-import { readOnlySupabase } from "./supabase";
+import { loadAll, readOnlySupabase } from "./supabase";
 import { cacheResearch } from "./research-cache";
 
 export const getHighlights = cacheResearch("research-highlights", async (requested?: string) => {
@@ -30,18 +29,24 @@ export const getHighlights = cacheResearch("research-highlights", async (request
     const previous = summary(investor.id, prior);
     return current && previous ? [{ investor, current, previous }] : [];
   });
-  const comparisons: ManagerChanges[] = [];
+  const winners: ResearchHighlight[] = [];
+  let compared = 0;
   let failed = 0;
   // Concentrated active-manager portfolios keep this preview bounded. Use the same comparison
   // and corporate-action rules as the dashboards, with at most three managers loading at once.
   for (let start = 0; start < eligible.length; start += 3) {
-    const results = await Promise.allSettled(eligible.slice(start, start + 3).map(async ({ investor, current, previous }) => ({
-      investor: { id: investor.id, name: investor.name, slug: investor.slug }, changes: await getPortfolioChanges(investor.id, current, previous),
-    })));
+    const results = await Promise.allSettled(eligible.slice(start, start + 3).map(async ({ investor, current, previous }) => {
+      const changes = await getPortfolioChanges(investor.id, current, previous);
+      return managerHighlight({ id: investor.id, name: investor.name, slug: investor.slug }, changes);
+    }));
     for (const result of results) {
-      if (result.status === "fulfilled") comparisons.push(result.value);
-      else failed += 1;
+      if (result.status === "rejected") {
+        failed += 1;
+        continue;
+      }
+      compared += 1;
+      if (result.value) winners.push(result.value);
     }
   }
-  return { period, periods, total: managers.length, eligible: eligible.length, compared: comparisons.length, highlights: notableChanges(comparisons), failed };
+  return { period, periods, total: managers.length, eligible: eligible.length, compared, highlights: rankHighlights(winners), failed };
 }, { cacheable: (overview) => overview.failed === 0 });

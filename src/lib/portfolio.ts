@@ -1,4 +1,4 @@
-// Presentation helpers for reported 13F data: formatting values, dates and quarters. Kept free of
+// Shared helpers for reported 13F portfolios, values, dates and quarters. Kept free of
 // imports so Node's test runner can load it directly.
 
 // A reported position: a quarter's filing rows for the same security (CUSIP), position type and
@@ -15,6 +15,10 @@ export type Position = {
   rowCount: number; // Filing rows combined into this position.
   portfolioShare: number; // Fraction of the quarter's total reported value.
 };
+
+export function portfolioShare(positionValueUsd: number, portfolioValueUsd: number): number {
+  return portfolioValueUsd > 0 ? positionValueUsd / portfolioValueUsd : 0;
+}
 
 export const POSITION_SORTS = [
   { value: "value-desc", label: "Value: highest first", column: "value_usd", ascending: false },

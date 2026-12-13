@@ -1,13 +1,11 @@
 import "server-only";
 import { cache } from "react";
 import { companyName, investorName, stockName } from "./names";
-import { load, loadAll, PAGE_SIZE } from "./portfolio-data";
 import { identifiesStock, lastQuarterBefore, type Conversion, type CusipPeriod } from "./stock";
-import { directoryQuarters, summarizeStock, type StockRowSummary } from "./stock-ownership";
-import { readOnlySupabase } from "./supabase";
+import { directoryQuarters, stockDashboard, summarizeStock, type StockDashboardSelection, type StockRowSummary } from "./stock-ownership";
+import { load, loadAll, loadInBatches, PAGE_SIZE, readOnlySupabase } from "./supabase";
 import type { ComparisonSecurity } from "./portfolio-changes";
 import { cacheResearch } from "./research-cache";
-export { loadAll } from "./portfolio-data";
 
 // A stock (one share class of one issuer) from the securities and security_identifiers tables.
 export type Stock = {
@@ -37,17 +35,6 @@ const IDENTIFIER_COLUMNS = "security_id, identifier_type, identifier_value, name
 const today = () => new Date().toISOString().slice(0, 10);
 const validOn = (row: { valid_from: string; valid_to: string | null }, date: string) =>
   row.valid_from <= date && (row.valid_to === null || date < row.valid_to);
-
-// Bound both URL size and concurrency when matching a large portfolio's identifiers.
-export async function loadInBatches<T>(values: string[], read: (batch: string[]) => Promise<T[]>): Promise<T[]> {
-  const unique = [...new Set(values)];
-  const batches = Array.from({ length: Math.ceil(unique.length / 150) }, (_, index) => unique.slice(index * 150, (index + 1) * 150));
-  const rows: T[] = [];
-  for (let index = 0; index < batches.length; index += 4) {
-    rows.push(...(await Promise.all(batches.slice(index, index + 4).map(read))).flat());
-  }
-  return rows;
-}
 
 export async function getComparisonSecurities(cusips: string[], extraIds: string[] = []): Promise<ComparisonSecurity[]> {
   const db = readOnlySupabase();
@@ -343,6 +330,10 @@ export async function getStockOwnership(stock: Stock): Promise<StockOwnership> {
   // Sibling caches: Next bypasses nested unstable_cache reads during an outer cache fill.
   const [references, positions] = await Promise.all([getOwnershipReferences(), getStockOwnershipPositions(stock)]);
   return { ...references, ...positions };
+}
+
+export async function getStockDashboard(stock: Stock, selection: StockDashboardSelection) {
+  return stockDashboard(stock, await getStockOwnership(stock), selection);
 }
 
 type DirectoryStock = Pick<Stock, "securityId" | "cusips">;

@@ -2,7 +2,8 @@ import {
   exactShareRatio, holdingSeries, identifiesStock, previousQuarter, quarterChange, receivedInQuarter, uncertainZero,
   type Received, type Unconfirmed,
 } from "./stock.ts";
-import { stockOverview } from "./stock-overview.ts";
+import { portfolioShare } from "./portfolio.ts";
+import { matchesStockFilter, stockOverview, type OverviewRow, type StockFilter } from "./stock-overview.ts";
 import type { Stock, StockOwnership, StockPosition } from "./stock-data";
 
 type StockIdentity = Pick<Stock, "cusips">;
@@ -51,7 +52,14 @@ export function stockHoldingHistory(stock: StockIdentity, quarters: string[], ow
     return quarterChange(holdings[position], holdings[position - 1], confirmingRatios);
   };
 
-  return { series, changeAt };
+  function quarterRows(index: number) {
+    return investors.map((investor) => {
+      const holdings = series.get(investor.id)!;
+      return { investor, current: holdings[index], previous: holdings[index - 1], change: changeAt(investor.id, index) };
+    });
+  }
+
+  return { series, changeAt, quarterRows };
 }
 
 export function directoryQuarters(selected: string): string[] {
@@ -60,8 +68,14 @@ export function directoryQuarters(selected: string): string[] {
   return periods;
 }
 
+function ownershipCounts<T extends OverviewRow>(rows: T[]) {
+  const holders = rows.filter(row => row.current.state === "held").sort((a, b) => b.current.valueUsd - a.current.valueUsd);
+  const comparable = rows.filter(row => row.change.kind !== "not-comparable").length;
+  return { holders, comparable, counts: stockOverview(rows) };
+}
+
 export function summarizeStock(stock: StockIdentity, periods: string[], ownership: StockOwnership) {
-  const { series, changeAt } = stockHoldingHistory(stock, periods, ownership);
+  const { series, quarterRows } = stockHoldingHistory(stock, periods, ownership);
   const history = [...series.values()];
   const trend = periods.map((period, index) => {
     const holdings = history.map(investor => investor[index]);
@@ -70,13 +84,8 @@ export function summarizeStock(stock: StockIdentity, periods: string[], ownershi
     return { period, count: identified && known ? holdings.filter(holding => holding.state === "held").length : null };
   });
   const index = periods.length - 1;
-  const rows = ownership.investors.map(investor => ({
-    investor, current: series.get(investor.id)![index], change: changeAt(investor.id, index),
-  }));
-  const holders = rows.filter(row => row.current.state === "held").sort((a, b) => b.current.valueUsd - a.current.valueUsd);
-  const comparable = rows.filter(row => row.change.kind !== "not-comparable").length;
+  const { holders, comparable, counts } = ownershipCounts(quarterRows(index));
   const count = trend[index].count;
-  const counts = stockOverview(rows);
   const largest = holders[0];
   return {
     count, trend,
@@ -89,3 +98,57 @@ export function summarizeStock(stock: StockIdentity, periods: string[], ownershi
 }
 
 export type StockRowSummary = ReturnType<typeof summarizeStock>;
+
+export type StockDashboardSelection = {
+  filter: StockFilter;
+  quarter?: string | string[];
+  investor?: string | string[];
+};
+
+export function stockDashboard(stock: StockIdentity, ownership: StockOwnership, selection: StockDashboardSelection) {
+  const { filter, quarter: requestedQuarter, investor: requestedInvestor } = selection;
+  const { investors, reports, positions } = ownership;
+  const quarters = [...new Set(reports.map((report) => report.reportPeriod))].sort();
+  const latest = quarters.at(-1);
+  const selected = requestedQuarter === undefined ? latest : quarters.find((quarter) => quarter === requestedQuarter);
+  if (!latest || !selected) return null;
+
+  const { series, changeAt, quarterRows } = stockHoldingHistory(stock, quarters, ownership);
+  const rows = quarterRows(quarters.indexOf(selected)).map((row) => {
+    const portfolio = reports.find((report) => report.investorId === row.investor.id && report.reportPeriod === selected);
+    return {
+      ...row,
+      portfolioShare: portfolioShare(row.current.valueUsd, portfolio?.valueUsd ?? 0),
+      options: positions.filter((position) => position.investorId === row.investor.id && position.reportPeriod === selected && position.positionType !== "long"),
+    };
+  });
+  const { holders, comparable, counts } = ownershipCounts(rows);
+  // Current-quarter facts remain countable even when no share changes can be compared.
+  const dashboardCounts = comparable > 0 ? counts : {
+    ...counts, increased: null, decreased: null, opened: null, closed: null, unchanged: null, "corporate-action": null,
+  };
+  const visible = rows.filter((row) => matchesStockFilter(row, filter));
+  const visibleHolders = holders.filter((row) => matchesStockFilter(row, filter));
+  // Investors that held none in either quarter are listed by name in one line; those that closed a
+  // position, or whose zero is uncertain, keep a row.
+  const notHeldEither = filter === "all" ? visible.filter((row) => row.change.kind === "not-held" && !uncertainZero(row.current) && row.options.length === 0) : [];
+  const notHeld = visible.filter((row) => row.current.state === "not-held" && !uncertainZero(row.current) && !notHeldEither.includes(row));
+  const unclear = visible.filter((row) => row.current.state === "unclear" || uncertainZero(row.current));
+  const noReport = visible.filter((row) => row.current.state === "no-report");
+  const previousReports = reports.filter((report) => report.reportPeriod === previousQuarter(selected)).length;
+
+  // The investor shown in the chart: chosen in the URL, otherwise the holder with the most reported quarters
+  // (the larger holder on a tie), so the chart shows the longest history.
+  const charted = investors.filter((investor) => series.get(investor.id)?.some((holding) => holding.state === "held"));
+  const reportedQuarters = (investorId: string) => series.get(investorId)?.filter((holding) => holding.state !== "no-report").length ?? 0;
+  const candidates = holders.length > 0 ? holders.map((row) => row.investor) : charted;
+  const longestHistory = [...candidates].sort((a, b) => reportedQuarters(b.id) - reportedQuarters(a.id))[0];
+  const chartInvestor = charted.find((investor) => investor.slug === requestedInvestor) ?? longestHistory;
+  const chartSeries = chartInvestor ? series.get(chartInvestor.id)!.map((holding, i) => ({
+    holding, change: changeAt(chartInvestor.id, i),
+  })) : [];
+  return {
+    quarters, latest, selected, counts: dashboardCounts, comparable, previousReports, currentReports: rows.length - counts["no-report"],
+    visibleCount: visible.length, visibleHolders, notHeldEither, notHeld, unclear, noReport, charted, chartInvestor, chartSeries,
+  };
+}

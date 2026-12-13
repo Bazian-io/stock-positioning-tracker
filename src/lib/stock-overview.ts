@@ -16,7 +16,7 @@ export const STOCK_FILTERS = [
 ] as const;
 
 export type StockFilter = (typeof STOCK_FILTERS)[number]["value"];
-type OverviewRow = { current: QuarterHolding; change: Change };
+export type OverviewRow = { current: QuarterHolding; change: Change };
 
 // Holding is a current-quarter fact; direction requires a comparable previous report.
 // A holder can therefore also belong to an uncertainty or missing-comparison group.

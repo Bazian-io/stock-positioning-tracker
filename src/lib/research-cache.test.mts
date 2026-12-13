@@ -31,7 +31,7 @@ const { POST } = await import("../app/api/revalidate/route.ts");
 const { getInvestorBySlug, getInvestorSummaries, getPositions, getQuarterSummaries, getQuarterFilings } = await import("./portfolio-data.ts");
 const { getInvestorDirectory } = await import("./investor-directory-data.ts");
 const { getPortfolioChanges, getInvestorComparison } = await import("./portfolio-changes-data.ts");
-const { getStock, getStockOwnership, getStockLinks, getStockTickers, getStockPage, getStockDirectoryOwnership } = await import("./stock-data.ts");
+const { getStock, getStockDashboard, getStockOwnership, getStockLinks, getStockTickers, getStockPage, getStockDirectoryOwnership } = await import("./stock-data.ts");
 const { getHighlights } = await import("./research-highlights-data.ts");
 const { checkResearchCache } = await import("../../scripts/check-research-cache.mts");
 const { researchCacheConfiguration } = await import("./research-cache-config.ts");
@@ -417,6 +417,46 @@ test("cached ownership preserves options, uncertain identifiers and confidential
   assert.equal(queries.length, reads);
 });
 
+test("stock dashboard filters keep whole-quarter counts and the selected investor's history", async () => {
+  tables.investors.push({ ...tables.investors[0], id: "investor-b", slug: "second-manager" });
+  tables.quarterly_portfolios.push({ ...tables.quarterly_portfolios[0], investor_id: "investor-b" });
+  tables.portfolio_positions.push(
+    { ...tables.portfolio_positions[0], investor_id: "investor-b" },
+    { ...tables.portfolio_positions[1], position_type: "put", quantity: "50" },
+  );
+
+  const latest = await request(() => getStockDashboard(stock, { filter: "all" }));
+  assert.ok(latest);
+  assert.equal(latest.selected, current.reportPeriod);
+  assert.equal(latest.visibleHolders[0].portfolioShare, 0.15);
+  assert.equal(latest.visibleHolders[0].options[0].shares, 50);
+  assert.equal(latest.currentReports, 1);
+  assert.equal(latest.previousReports, 2);
+  assert.equal(latest.chartInvestor?.slug, "test-manager");
+
+  const filtered = await request(() => getStockDashboard(stock, { filter: "no-report", investor: "second-manager" }));
+  assert.ok(filtered);
+  assert.deepEqual(filtered.counts, latest.counts);
+  assert.equal(filtered.visibleCount, 1);
+  assert.equal(filtered.noReport[0].investor.slug, "second-manager");
+  assert.deepEqual(filtered.chartSeries.map(point => point.holding.state), ["held", "no-report"]);
+  assert.equal(filtered.chartSeries[1].change.kind, "not-comparable");
+  assert.equal(await request(() => getStockDashboard(stock, { filter: "all", quarter: "1990-03-31" })), null);
+});
+
+test("stock dashboard distinguishes unavailable activity from a measured zero", async () => {
+  const first = await request(() => getStockDashboard(stock, { quarter: previous.reportPeriod, filter: "opened" }));
+  assert.ok(first);
+  assert.deepEqual(first.counts, {
+    all: 1, holding: 1, increased: null, decreased: null, opened: null, closed: null, unchanged: null,
+    "corporate-action": null, "not-held": 0, unclear: 0, "not-comparable": 1, "no-report": 0,
+  });
+  const next = await request(() => getStockDashboard(stock, { quarter: current.reportPeriod, filter: "opened" }));
+  assert.ok(next);
+  assert.equal(next.counts.opened, 0);
+  assert.equal(next.counts.increased, 1);
+});
+
 test("UTC date changes refresh results whose ticker validity depends on today", async (t) => {
   let day = "2026-11-10T12:00:00.000Z", reads = 0;
   t.mock.method(Date.prototype, "toISOString", () => day);
@@ -512,6 +552,15 @@ test("database errors and failed later pages are never saved as complete summari
   const completeReads = queries.length;
   await request(getInvestorSummaries);
   assert.equal(queries.length, completeReads);
+});
+
+test("successful comparisons with no qualifying highlight still count towards coverage", async () => {
+  tables.portfolio_positions[1].quantity = tables.portfolio_positions[0].quantity;
+  tables.portfolio_positions[1].value_usd = tables.portfolio_positions[0].value_usd;
+  const overview = await request(() => getHighlights(current.reportPeriod));
+  assert.equal(overview.compared, 1);
+  assert.equal(overview.failed, 0);
+  assert.deepEqual(overview.highlights, []);
 });
 
 test("partial homepage comparisons retain their fallback but are retried on the next request", async () => {

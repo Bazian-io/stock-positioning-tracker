@@ -80,23 +80,27 @@ export function matchingInvestors<T extends SearchableInvestor>(investors: T[], 
     || (/^\d+$/.test(query) && investor.cik.replace(/^0+/, "") === query.replace(/^0+/, "")));
 }
 
-export type ManagerChanges = { investor: { id: string; name: string; slug: string }; changes: PortfolioChange[] };
-export type ResearchHighlight = { investor: ManagerChanges["investor"]; position: PortfolioChange; weightShift: number };
+type HighlightInvestor = { id: string; name: string; slug: string };
+export type ResearchHighlight = { investor: HighlightInvestor; position: PortfolioChange; weightShift: number };
 
-// One ordinary share change per manager, ranked by its absolute portfolio-weight shift.
-// Missing weights, corporate actions and uncertain comparisons cannot become highlights.
-export function notableChanges(comparisons: ManagerChanges[], limit = 6): ResearchHighlight[] {
-  const highlights: ResearchHighlight[] = [];
-  for (const { investor, changes } of comparisons) {
-    const candidates = changes.flatMap((position) => {
-      if (!["opened", "closed", "increased", "decreased"].includes(position.category)
-        || !["opened", "closed", "increased", "decreased"].includes(position.change.kind)
-        || position.previousWeight === null || position.currentWeight === null) return [];
-      const weightShift = Math.abs(position.currentWeight - position.previousWeight);
-      return Number.isFinite(weightShift) && weightShift > 0 ? [{ investor, position, weightShift }] : [];
-    }).sort((a, b) => b.weightShift - a.weightShift || a.position.id.localeCompare(b.position.id));
-    if (candidates[0]) highlights.push(candidates[0]);
+const highlightChanges = new Set(["opened", "closed", "increased", "decreased"]);
+
+export function managerHighlight(investor: HighlightInvestor, changes: PortfolioChange[]): ResearchHighlight | null {
+  let best: ResearchHighlight | null = null;
+  for (const position of changes) {
+    if (!highlightChanges.has(position.category) || !highlightChanges.has(position.change.kind)
+      || position.previousWeight === null || position.currentWeight === null) continue;
+    const weightShift = Math.abs(position.currentWeight - position.previousWeight);
+    if (!Number.isFinite(weightShift) || weightShift <= 0) continue;
+    if (!best || weightShift > best.weightShift
+      || (weightShift === best.weightShift && position.id.localeCompare(best.position.id) < 0)) {
+      best = { investor, position, weightShift };
+    }
   }
-  return highlights.sort((a, b) => b.weightShift - a.weightShift || a.investor.slug.localeCompare(b.investor.slug))
+  return best;
+}
+
+export function rankHighlights(highlights: ResearchHighlight[], limit = 6): ResearchHighlight[] {
+  return highlights.toSorted((a, b) => b.weightShift - a.weightShift || a.investor.slug.localeCompare(b.investor.slug))
     .slice(0, limit);
 }

@@ -1,10 +1,9 @@
 import "server-only";
 import { portfolioChanges, type ComparisonConversion, type ComparisonPosition, type ComparisonQuarter } from "./portfolio-changes";
-import { getComparisonSecurities, loadAll, loadInBatches } from "./stock-data";
+import { getComparisonSecurities } from "./stock-data";
 import { exactShareRatio, likelySplit, previousQuarter } from "./stock";
-import { readOnlySupabase } from "./supabase";
+import { load, loadAll, loadInBatches, readOnlySupabase } from "./supabase";
 import { compareInvestors } from "./investor-comparison";
-import { load } from "./portfolio-data";
 import { cacheResearch } from "./research-cache";
 
 type PositionRow = {
