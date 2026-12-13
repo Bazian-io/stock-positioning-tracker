@@ -1,7 +1,9 @@
+import { StockQuestionSearch } from "./stock-question-search";
 import dashboard from "@/components/dashboard/dashboard.module.css";
 import styles from "./research.module.css";
 
-export function ResearchSearch({ query = "", quarter }: { query?: string; quarter?: string }) {
+export function ResearchSearch({ query = "", quarter, ticker }: { query?: string; quarter?: string; ticker?: string }) {
+  if (process.env.OPENAI_API_KEY?.trim()) return <StockQuestionSearch query={query} quarter={quarter} ticker={ticker} />;
   return (
     <form action="/search" role="search" aria-label="Search stocks and investors" className={styles.searchForm}>
       <label htmlFor="research-search" className={styles.searchLabel}>Find a stock or investor</label>

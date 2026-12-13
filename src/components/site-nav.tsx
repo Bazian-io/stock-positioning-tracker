@@ -54,7 +54,7 @@ function NavigationLinks({ pathname = "", quarter }: { pathname?: string; quarte
       {SECTIONS.map(({ href, label }) => {
         const inSection = href !== "/" && pathname.startsWith(`${href}/`);
         return (
-          <Link key={href} href={researchHref(href, { quarter })} aria-current={pathname === href ? "page" : inSection ? "true" : undefined}>
+          <Link key={href} href={researchHref(href, { quarter, stock: href === "/search" ? /^\/stocks\/([A-Z0-9.-]+)$/.exec(pathname)?.[1] : undefined })} aria-current={pathname === href ? "page" : inSection ? "true" : undefined}>
             {label}
             <LinkPending />
           </Link>

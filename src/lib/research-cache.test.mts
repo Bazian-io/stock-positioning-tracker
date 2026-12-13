@@ -563,6 +563,43 @@ test("successful comparisons with no qualifying highlight still count towards co
   assert.deepEqual(overview.highlights, []);
 });
 
+test("AI question action sends only the question, inherits dashboard context and rejects bad model output", async t => {
+  const { askStockQuestion, clarifyStockQuestion } = await import("../app/search/question-actions.ts");
+  const localFetch = globalThis.fetch;
+  const previousKey = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "offline-question-key";
+  t.after(() => {
+    if (previousKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousKey;
+  });
+  const question = "Who bought more?";
+  let content = JSON.stringify({ kind: "holdings", stock: "", quarter: "", filter: "buy" });
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) !== "https://api.openai.com/v1/chat/completions") return localFetch(input, init);
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, "gpt-6-luna");
+    assert.equal(body.reasoning_effort, "none");
+    assert.equal(body.store, false);
+    assert.deepEqual(body.messages[1], { role: "user", content: question });
+    assert.equal(body.response_format.json_schema.strict, true);
+    calls++;
+    return Response.json({ choices: [{ finish_reason: "stop", message: { content } }] });
+  });
+  const response = await request(() => askStockQuestion(question, "TEST", previous.reportPeriod));
+  assert.ok(response.kind === "clarify" && response.field === "filter");
+  const result = await request(() => clarifyStockQuestion({ ...response.plan, filter: "increased" }));
+  assert.equal(result.kind === "result" && result.href, "/stocks/TEST?quarter=2026-03-31&filter=increased#holders");
+  assert.equal(calls, 1);
+  content = "{";
+  assert.equal((await askStockQuestion(question)).kind, "message");
+  content = JSON.stringify({ kind: "motive", stock: "", quarter: "", filter: "all" });
+  assert.match((await askStockQuestion(question)).text, /reasons/);
+  delete process.env.OPENAI_API_KEY;
+  assert.equal((await askStockQuestion(question)).kind, "message");
+  assert.equal(calls, 3);
+});
+
 test("partial homepage comparisons retain their fallback but are retried on the next request", async () => {
   fail = url => url.pathname.endsWith("comparison_positions");
   const partial = await request(() => getHighlights(current.reportPeriod));

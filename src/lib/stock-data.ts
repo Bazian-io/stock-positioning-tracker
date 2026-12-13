@@ -281,6 +281,11 @@ const getOwnershipReferences = cacheResearch("ownership-references", async () =>
   };
 });
 
+export async function getStockReportingQuarters(): Promise<string[]> {
+  const { reports } = await getOwnershipReferences();
+  return [...new Set(reports.map(report => report.reportPeriod))].sort().reverse();
+}
+
 // Every tracked investor's reported positions in the stock, in every quarter. The database selects
 // the stock's rows by CUSIP (portfolio_positions), so whole portfolios are never downloaded.
 const getStockOwnershipPositions = cacheResearch("stock-ownership-positions", async (stock: Stock): Promise<Omit<StockOwnership, "investors" | "reports">> => {

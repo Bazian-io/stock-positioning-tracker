@@ -239,6 +239,17 @@ Checks (offline; they never touch Supabase or SEC): `npm run test:db`, `npm run 
 `npm run test:web`, `npm run typecheck` and `npm run lint`. Read-only checks of the live data:
 `npm run check:data`; backups: `npm run backup:db`.
 
+## Optional AI-assisted search
+
+Create a project key on the [OpenAI API keys page](https://platform.openai.com/api-keys).
+Set `OPENAI_API_KEY` in `.env.local` for local development and restart the app with `npm run dev`.
+For a deployment, set the same server-side variable in its environment. Questions use OpenAI API billing.
+Plain ticker and investor searches use the existing database search. Natural-language questions and submissions via
+**Ask AI** send the visitor’s text to OpenAI’s `gpt-6-luna` through one HTTPS request. The app checks
+its structured search fields against the stock directory and available quarters. Follow-up choices use the database
+directly. The result link shows the stock, quarter and filter. **Ask about** on a stock page carries its context.
+Without a key the ordinary search form remains available.
+
 ## Further documentation
 
 - [collectors/README.md](collectors/README.md): collector commands, amendments, multiple CIKs.

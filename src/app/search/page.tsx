@@ -84,13 +84,14 @@ export default async function SearchPage({ searchParams }: { searchParams: Promi
   const query = searchQuery(params.q);
   const quarter = reportingQuarter(params.quarter);
   const page = resultPage(params.page);
+  const ticker = typeof params.stock === "string" && /^[A-Z0-9.-]{1,16}$/.test(params.stock) ? params.stock : undefined;
   return (
     <main className={dashboard.page}>
       <header>
         <h1 className={dashboard.title}>Search stocks &amp; investors</h1>
         <p className={dashboard.meta}>{quarter ? `Researching ${quarterLabel(quarter)}. Missing reports are marked as unavailable.` : "Start with a company, ticker or investor. Each result opens its reported holdings."}</p>
       </header>
-      <ResearchSearch key={`${query}:${quarter ?? ""}`} query={query} quarter={quarter} />
+      <ResearchSearch key={`${query}:${quarter ?? ""}:${ticker ?? ""}`} query={query} quarter={quarter} ticker={ticker} />
       {query ? <>
         <p className={dashboard.note}>Results for &ldquo;{query}&rdquo;</p>
         <Suspense key={`${query}:${quarter}:${page}`} fallback={<p role="status" className={dashboard.cardSubtitle}>Finding stocks and investors…</p>}>

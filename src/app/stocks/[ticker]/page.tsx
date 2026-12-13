@@ -219,6 +219,9 @@ export default async function StockPage({ params, searchParams }: StockPageProps
               <span>{stock.ticker} · {EXCHANGE_NAMES[stock.exchange] ?? stock.exchange}</span>
               <span>{kind}</span>
             </p>
+            {process.env.OPENAI_API_KEY?.trim() && (
+              <Link href={researchHref("/search", { stock: stock.ticker, quarter: selected })}>Ask about {stock.ticker}</Link>
+            )}
             <details className={styles.disclosure}>
               <summary>Security identifiers</summary>
               <div className={styles.meta}>
